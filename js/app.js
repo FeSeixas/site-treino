@@ -5,7 +5,13 @@
 import { EQUIPMENT_INFO, MUSCLE_GROUPS, EQUIPMENT_TYPES } from './data.js';
 import { PLATE_MODES, resolvePlates, getPlateBadgeText, renderPlateVisualizerSvg, formatKg } from './plates.js';
 import { storage, DEFAULT_START_DATE } from './storage.js';
-import { computeGamification, evaluateSessionXpGain, XP_RULES } from './gamification.js';
+import {
+  computeGamification,
+  evaluateSessionXpGain,
+  formatBrazilianTonnageComparison,
+  formatTonnageKg,
+  XP_RULES
+} from './gamification.js';
 import {
   renderWeightChart,
   renderExerciseProgressionChart,
@@ -44,6 +50,8 @@ const state = {
   reportExerciseId: '',
   reportMetric: 'max_weight', // 'max_weight' | 'volume'
   expandedSessions: new Set(),
+  tonnageComparisonIdx: 0,
+  achievementFilter: 'all', // 'all' | 'unlocked' | 'locked'
 
   weightChartMode: 'cumulative', // 'cumulative' | 'bodyweight'
   editingWeightId: null,
@@ -1682,14 +1690,14 @@ function startElapsedClockLoop() {
 }
 
 function renderXpCompactCardHtml(gam) {
-  const weeklyText = gam.weeklyBonusAchievedThisWeek
-    ? `✓ Bônus semanal (+${XP_RULES.WEEKLY_GOAL_BONUS} XP) garantido! (${gam.currentWeekWorkouts}/${gam.weeklyBonusTarget})`
-    : gam.remainingForWeeklyBonus === 1
-    ? `Falta 1 treino nesta semana p/ bônus de +${XP_RULES.WEEKLY_GOAL_BONUS} XP (${gam.currentWeekWorkouts}/${gam.weeklyBonusTarget})`
-    : `Faltam ${gam.remainingForWeeklyBonus} treinos nesta semana p/ bônus de +${XP_RULES.WEEKLY_GOAL_BONUS} XP (${gam.currentWeekWorkouts}/${gam.weeklyBonusTarget})`;
+  const streakCount = gam.streak.currentStreak;
+  const streakPillClass = streakCount > 0 ? 'is-active' : '';
+  const weeklyText = gam.streak.isCurrentWeekSecured
+    ? `✓ Chama garantida nesta semana! (+${XP_RULES.WEEKLY_GOAL_BONUS} XP · ${gam.currentWeekWorkouts}/${gam.weeklyBonusTarget})`
+    : `${gam.streak.statusText} (${gam.currentWeekWorkouts}/${gam.weeklyBonusTarget})`;
 
   return `
-    <section class="card xp-card" aria-label="Nível e XP">
+    <section class="card xp-card" aria-label="Nível, XP e Streak Semanal">
       <div class="xp-card-top">
         <div class="xp-level-identity">
           <div class="xp-level-badge">
@@ -1699,7 +1707,8 @@ function renderXpCompactCardHtml(gam) {
           <div>
             <h3 class="xp-rank-title">
               <span>${gam.rankIcon} ${esc(gam.rank)}</span>
-              <span class="badge badge-purple">${gam.totalXp.toLocaleString('pt-BR')} XP total</span>
+              <span class="badge badge-purple">${gam.totalXp.toLocaleString('pt-BR')} XP</span>
+              <span class="streak-compact-pill ${streakPillClass}" title="Streak semanal (recorde: ${gam.streak.bestStreak} sem.)">🔥 ${streakCount} sem</span>
             </h3>
             <div class="xp-total-sub">Faltam <strong>${gam.xpRemainingForNext} XP</strong> para o Nível ${gam.level + 1}</div>
           </div>
@@ -1739,7 +1748,6 @@ function renderTrainTab() {
           <div class="phase-meta">${esc(phase.detail)}</div>
           <div class="badge-row" style="margin-top:8px;">
             <span class="badge badge-success">Semana atual: ${stats.thisWeekCount}/${stats.weeklyGoal} treinos</span>
-            ${stats.activeWeeksStreak > 0 ? `<span class="badge badge-primary">🔥 ${stats.activeWeeksStreak} sem. ativas</span>` : ''}
           </div>
         </div>
         <button type="button" class="btn btn-secondary btn-sm" id="btn-phase-edit-date">Alterar início</button>
@@ -2226,6 +2234,59 @@ function bindActiveWorkoutEvents() {
   });
 }
 
+function renderSessionTonnageHighlightHtml(tonnageComp) {
+  if (!tonnageComp) return '';
+  if (tonnageComp.isBodyweightOnly) {
+    return `
+      <div class="tonnage-session-box is-bodyweight">
+        <div class="tonnage-session-icon" aria-hidden="true">🤸</div>
+        <div class="tonnage-session-text">
+          <span class="tonnage-session-kicker">Tonelagem da Sessão · 0 kg de carga externa</span>
+          <strong>${esc(tonnageComp.sessionSentence)}</strong>
+        </div>
+      </div>
+    `;
+  }
+  return `
+    <div class="tonnage-session-box">
+      <div class="tonnage-session-icon" aria-hidden="true">${tonnageComp.unit.emoji}</div>
+      <div class="tonnage-session-text">
+        <span class="tonnage-session-kicker">Tonelagem em Unidades Brasileiras</span>
+        <strong>${esc(tonnageComp.sessionSentence)}</strong>
+      </div>
+    </div>
+  `;
+}
+
+function renderNewlyUnlockedAchievementsHtml(newlyUnlocked = []) {
+  if (!Array.isArray(newlyUnlocked) || newlyUnlocked.length === 0) return '';
+  const heading =
+    newlyUnlocked.length === 1
+      ? '🏆 Nova Conquista Desbloqueada!'
+      : `🏆 ${newlyUnlocked.length} Novas Conquistas Desbloqueadas!`;
+
+  return `
+    <div class="unlock-celebration-box" role="status">
+      <strong class="unlock-celebration-title">${heading}</strong>
+      <div class="unlock-celebration-list">
+        ${newlyUnlocked
+          .map(
+            (ach) => `
+          <div class="unlock-celebration-item">
+            <span class="unlock-celebration-icon" aria-hidden="true">${ach.icon}</span>
+            <div class="unlock-celebration-meta">
+              <strong>${esc(ach.title)}</strong>
+              <span>${esc(ach.description)}</span>
+            </div>
+          </div>
+        `
+          )
+          .join('')}
+      </div>
+    </div>
+  `;
+}
+
 function renderSessionXpBreakdownHtml(xpEval) {
   return `
     ${
@@ -2238,6 +2299,8 @@ function renderSessionXpBreakdownHtml(xpEval) {
     `
         : ''
     }
+    ${renderNewlyUnlockedAchievementsHtml(xpEval.newlyUnlockedAchievements)}
+    ${renderSessionTonnageHighlightHtml(xpEval.sessionTonnageComparison)}
     <div class="xp-session-box">
       <div class="xp-session-head">
         <strong style="font-size:0.9rem;">Recompensa de XP da Sessão</strong>
@@ -2262,7 +2325,7 @@ function renderSessionXpBreakdownHtml(xpEval) {
         }
       </div>
       <div style="font-size:0.78rem;color:var(--text-muted);">
-        Após salvar: <strong>Nv. ${xpEval.after.level} (${esc(xpEval.after.rank)})</strong> · ${xpEval.after.xpIntoLevel}/${xpEval.after.xpNeededForNext} XP (${xpEval.after.progressPct}%)
+        Após salvar: <strong>Nv. ${xpEval.after.level} (${xpEval.after.rankIcon} ${esc(xpEval.after.rank)})</strong> · ${xpEval.after.xpIntoLevel}/${xpEval.after.xpNeededForNext} XP (${xpEval.after.progressPct}%)
       </div>
       <div class="xp-progress-track">
         <div class="xp-progress-fill" style="width:${xpEval.after.progressPct}%"></div>
@@ -2331,8 +2394,8 @@ function openFinishWorkoutModal() {
           <strong class="kpi-value">${completedSets}/${totalSets}</strong>
         </div>
         <div class="kpi-card">
-          <span class="kpi-label">Volume</span>
-          <strong class="kpi-value">${Math.round(totalVolume)} kg</strong>
+          <span class="kpi-label">Tonelagem</span>
+          <strong class="kpi-value">${formatTonnageKg(xpPreview.sessionTonnageKg)}</strong>
         </div>
       </div>
 
@@ -2442,12 +2505,16 @@ function openFinishWorkoutModal() {
     }
 
     openModal(
-      xpEarned.leveledUp ? '🎉 Level Up & Treino Salvo!' : 'Treino Concluído!',
+      xpEarned.leveledUp
+        ? '🎉 Level Up & Treino Salvo!'
+        : xpEarned.newlyUnlockedAchievements.length > 0
+        ? '🏆 Treino Concluído & Nova Conquista!'
+        : 'Treino Concluído!',
       `
         ${renderSessionXpBreakdownHtml(xpEarned)}
         <div class="card-subtle" style="font-size:0.84rem;color:var(--text-muted);display:flex;flex-direction:column;gap:4px;">
           <strong style="color:var(--text);">${esc(savedSession.routineName)}</strong>
-          <span>${formatBrDate(savedSession.date)} · ${savedSession.durationMin} min · ${savedSession.completedSets}/${savedSession.totalSets} séries · ${savedSession.totalVolumeKg} kg</span>
+          <span>${formatBrDate(savedSession.date)} · ${savedSession.durationMin} min · ${savedSession.completedSets}/${savedSession.totalSets} séries · ${formatTonnageKg(xpEarned.sessionTonnageKg)}</span>
           <span>Lombar: ${esc(savedSession.lumbarStatus)} · Esforço: ${savedSession.effort}/5</span>
         </div>
         <div class="form-grid-2">
@@ -2466,11 +2533,13 @@ function openFinishWorkoutModal() {
 
     showToast(
       xpEarned.leveledUp
-        ? `🎉 Level Up! Nv. ${xpEarned.after.level} (${xpEarned.after.rank}) · +${xpEarned.totalGain} XP!`
+        ? `🎉 Level Up! Nv. ${xpEarned.after.level} (${xpEarned.after.rankIcon} ${xpEarned.after.rank}) · +${xpEarned.totalGain} XP!`
+        : xpEarned.newlyUnlockedAchievements.length > 0
+        ? `🏆 ${xpEarned.newlyUnlockedAchievements.length} nova(s) conquista(s) e +${xpEarned.totalGain} XP!`
         : prsAchieved.length > 0
         ? `Sessão salva (+${xpEarned.totalGain} XP) com ${prsAchieved.length} PR(s)! 🏆`
         : `Sessão salva! +${xpEarned.totalGain} XP ganhos.`,
-      xpEarned.leveledUp || prsAchieved.length > 0 ? 'pr' : 'success'
+      xpEarned.leveledUp || xpEarned.newlyUnlockedAchievements.length > 0 || prsAchieved.length > 0 ? 'pr' : 'success'
     );
   });
 }
@@ -3029,8 +3098,19 @@ function formatReportsSummaryText() {
 
   lines.push(`📊 Resumo FernwehTrack (${formatBrDate(toLocalIsoDate(new Date()))})`);
   lines.push(
-    `Nível ${gam.level} · ${gam.rank} · ${gam.totalXp} XP acumulados (${gam.xpIntoLevel}/${gam.xpNeededForNext} XP p/ Nv. ${gam.level + 1})`
+    `Nível ${gam.level} · ${gam.rankIcon} ${gam.rank} · ${gam.totalXp.toLocaleString('pt-BR')} XP acumulados (${gam.xpIntoLevel}/${gam.xpNeededForNext} XP p/ Nv. ${gam.level + 1})`
   );
+  const streakUnit = gam.streak.currentStreak === 1 ? 'semana' : 'semanas';
+  const bestUnit = gam.streak.bestStreak === 1 ? 'semana' : 'semanas';
+  lines.push(
+    `🔥 Streak Semanal: ${gam.streak.currentStreak} ${streakUnit} (Recorde: ${gam.streak.bestStreak} ${bestUnit}) · ${gam.streak.statusText}`
+  );
+  if (gam.totalTonnageKg > 0) {
+    lines.push(
+      `🏋️ Tonelagem Acumulada: ${formatTonnageKg(gam.totalTonnageKg)} (${gam.tonnageComparison.totalSentence})`
+    );
+  }
+  lines.push(`🏆 Conquistas: ${gam.unlockedAchievementsCount}/${gam.totalAchievementsCount}`);
   lines.push(`Fase atual: ${phase.title}`);
 
   const recentSessions = state.sessions.slice(0, 5);
@@ -3099,10 +3179,37 @@ function formatReportsSummaryText() {
   return lines.join('\n');
 }
 
+function renderTonnageTotalBoxInnerHtml(gam, variantIdx = 0) {
+  const hasSessions = state.sessions.length > 0;
+  const comp = formatBrazilianTonnageComparison(gam.totalTonnageKg, { variantIndex: variantIdx });
+  const canSwap = !comp.isBodyweightOnly && comp.compatibleUnits.length > 1;
+  const headline = comp.isBodyweightOnly
+    ? hasSessions
+      ? comp.totalSentence
+      : 'Complete treinos com carga para ver sua tonelagem em unidades brasileiras!'
+    : `${comp.unit.emoji} ${comp.totalSentence}`;
+
+  return `
+    <div class="tonnage-total-main">
+      <div class="tonnage-total-kicker">Tonelagem Total Acumulada</div>
+      <div class="tonnage-total-row">
+        <strong class="tonnage-total-value">${formatTonnageKg(gam.totalTonnageKg)}</strong>
+        ${
+          canSwap
+            ? `<button type="button" class="tonnage-swap-btn" id="btn-swap-tonnage-unit" title="Sortear outra unidade brasileira compatível">↻ Outra comparação</button>`
+            : ''
+        }
+      </div>
+      <div class="tonnage-total-equiv">${esc(headline)}</div>
+    </div>
+  `;
+}
+
 function renderXpReportsBreakdownCardHtml(gam) {
   const b = gam.breakdown;
+  const streak = gam.streak;
   return `
-    <section class="card xp-card" aria-label="Progresso de Nível e fontes de XP">
+    <section class="card xp-card" aria-label="Progresso de Nível, Streak e fontes de XP">
       <div class="xp-card-top">
         <div class="xp-level-identity">
           <div class="xp-level-badge">
@@ -3125,6 +3232,24 @@ function renderXpReportsBreakdownCardHtml(gam) {
 
       <div class="xp-progress-track">
         <div class="xp-progress-fill" style="width:${gam.progressPct}%"></div>
+      </div>
+
+      <div class="gamification-highlights-grid">
+        <div class="streak-summary-box ${streak.isCurrentWeekSecured ? 'is-secured' : ''}">
+          <div class="streak-summary-top">
+            <span class="streak-summary-label">🔥 Streak Semanal</span>
+            <span class="streak-best-badge">Recorde: ${streak.bestStreak} ${streak.bestStreak === 1 ? 'sem.' : 'sem.'}</span>
+          </div>
+          <div class="streak-summary-val">
+            <strong>${streak.currentStreak}</strong>
+            <span>${streak.currentStreak === 1 ? 'semana seguida' : 'semanas seguidas'}</span>
+          </div>
+          <div class="streak-summary-status">${esc(streak.statusText)}</div>
+        </div>
+
+        <div class="tonnage-total-box" id="reports-tonnage-total-box">
+          ${renderTonnageTotalBoxInnerHtml(gam, state.tonnageComparisonIdx)}
+        </div>
       </div>
 
       <div class="xp-sources-grid">
@@ -3153,6 +3278,105 @@ function renderXpReportsBreakdownCardHtml(gam) {
           <strong class="xp-source-val">+${b.weightsXp} XP</strong>
           <span class="xp-source-sub">${b.scoredWeightDaysCount} × ${XP_RULES.WEIGHT_LOG_DAILY} XP</span>
         </div>
+      </div>
+    </section>
+  `;
+}
+
+function renderAchievementsGalleryInnerHtml(gam, filter = 'all') {
+  const all = gam.achievements || [];
+  let list;
+  if (filter === 'unlocked') {
+    list = all.filter((a) => a.unlocked);
+  } else if (filter === 'locked') {
+    list = all.filter((a) => !a.unlocked);
+  } else {
+    // Em "Todas", conquistas desbloqueadas aparecem primeiro
+    list = [...all.filter((a) => a.unlocked), ...all.filter((a) => !a.unlocked)];
+  }
+
+  if (list.length === 0) {
+    const emptyMsg =
+      filter === 'unlocked'
+        ? 'Nenhuma conquista desbloqueada ainda. Complete seu 1º treino para começar!'
+        : 'Parabéns! Você desbloqueou todas as 18 conquistas! 🦍🏆';
+    return `<div class="chart-empty">${emptyMsg}</div>`;
+  }
+
+  return `
+    <div class="achievements-grid">
+      ${list
+        .map(
+          (ach) => `
+        <article class="achievement-card ${ach.unlocked ? 'is-unlocked' : 'is-locked'}">
+          <div class="achievement-card-head">
+            <div class="achievement-icon" aria-hidden="true">${ach.icon}</div>
+            <div class="achievement-title-wrap">
+              <h3 class="achievement-title">${esc(ach.title)}</h3>
+              <span class="achievement-category">${esc(ach.category)}</span>
+            </div>
+            ${
+              ach.unlocked
+                ? `<span class="achievement-check-badge" title="Conquista desbloqueada">✓</span>`
+                : `<span class="achievement-lock-badge" aria-hidden="true">🔒</span>`
+            }
+          </div>
+          <p class="achievement-desc">${esc(ach.description)}</p>
+          ${
+            ach.unlocked
+              ? `
+            <div class="achievement-done-row">
+              <span class="badge badge-success">✓ Concluída</span>
+              <span class="achievement-progress-text">${esc(ach.progressLabel)}</span>
+            </div>
+          `
+              : `
+            <div class="achievement-progress-wrap">
+              <div class="achievement-progress-meta">
+                <span>Progresso</span>
+                <strong>${esc(ach.progressLabel)}</strong>
+              </div>
+              <div class="achievement-progress-track" role="progressbar" aria-valuenow="${ach.progressPct}" aria-valuemin="0" aria-valuemax="100">
+                <div class="achievement-progress-fill" style="width:${ach.progressPct}%"></div>
+              </div>
+            </div>
+          `
+          }
+        </article>
+      `
+        )
+        .join('')}
+    </div>
+  `;
+}
+
+function renderAchievementsSectionHtml(gam) {
+  const unlocked = gam.unlockedAchievementsCount;
+  const total = gam.totalAchievementsCount;
+  const locked = total - unlocked;
+  const f = state.achievementFilter;
+
+  return `
+    <section class="card achievements-section" aria-label="Galeria de Conquistas">
+      <div class="achievements-header">
+        <div>
+          <h2>🏆 Conquistas (${unlocked} / ${total})</h2>
+          <p class="section-sub">Desbloqueie troféus com consistência, PRs, tonelagem, isometria e balança.</p>
+        </div>
+        <div class="achievement-filters" role="group" aria-label="Filtrar conquistas">
+          <button type="button" class="ach-filter-btn ${f === 'all' ? 'active' : ''}" data-ach-filter="all">
+            Todas (${total})
+          </button>
+          <button type="button" class="ach-filter-btn ${f === 'unlocked' ? 'active' : ''}" data-ach-filter="unlocked">
+            Desbloqueadas (${unlocked})
+          </button>
+          <button type="button" class="ach-filter-btn ${f === 'locked' ? 'active' : ''}" data-ach-filter="locked">
+            Faltam (${locked})
+          </button>
+        </div>
+      </div>
+      <div id="achievements-gallery-body">
+        ${renderAchievementsGalleryInnerHtml(gam, f)}
       </div>
     </section>
   `;
@@ -3195,9 +3419,9 @@ function renderReportsTab() {
           <span class="kpi-sub">treinos concluídos</span>
         </div>
         <div class="kpi-card">
-          <span class="kpi-label">Sequência Ativa</span>
-          <strong class="kpi-value text-warning">${consistency.activeWeeksStreak} sem.</strong>
-          <span class="kpi-sub">semanas consecutivas</span>
+          <span class="kpi-label">Streak Semanal</span>
+          <strong class="kpi-value text-warning">🔥 ${gam.streak.currentStreak} sem.</strong>
+          <span class="kpi-sub">recorde: ${gam.streak.bestStreak} sem.</span>
         </div>
         <div class="kpi-card">
           <span class="kpi-label">Sessões Totais</span>
@@ -3210,6 +3434,9 @@ function renderReportsTab() {
           <span class="kpi-sub">recordes catalogados</span>
         </div>
       </section>
+
+      <!-- Galeria de Conquistas / Troféus -->
+      ${renderAchievementsSectionHtml(gam)}
 
       <!-- Heatmap de Consistência -->
       <section class="card">
@@ -3361,6 +3588,30 @@ function renderReportsTab() {
   document.getElementById('btn-copy-full-summary')?.addEventListener('click', async () => {
     const ok = await copyTextToClipboard(formatReportsSummaryText());
     showToast(ok ? 'Resumo copiado!' : 'Não foi possível copiar o resumo.', ok ? 'success' : 'error');
+  });
+
+  function bindSwapTonnageButton() {
+    document.getElementById('btn-swap-tonnage-unit')?.addEventListener('click', () => {
+      const box = document.getElementById('reports-tonnage-total-box');
+      if (!box) return;
+      state.tonnageComparisonIdx = (state.tonnageComparisonIdx + 1) % 1000;
+      box.innerHTML = renderTonnageTotalBoxInnerHtml(gam, state.tonnageComparisonIdx);
+      bindSwapTonnageButton();
+    });
+  }
+  bindSwapTonnageButton();
+
+  dom.main.querySelectorAll('[data-ach-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.achievementFilter = btn.dataset.achFilter;
+      dom.main.querySelectorAll('[data-ach-filter]').forEach((b) => {
+        b.classList.toggle('active', b === btn);
+      });
+      const galleryBody = document.getElementById('achievements-gallery-body');
+      if (galleryBody) {
+        galleryBody.innerHTML = renderAchievementsGalleryInnerHtml(gam, state.achievementFilter);
+      }
+    });
   });
 
   dom.main.querySelectorAll('[data-copy-session]').forEach((btn) => {
