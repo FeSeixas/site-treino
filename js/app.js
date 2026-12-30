@@ -5,6 +5,7 @@
 import { EQUIPMENT_INFO, MUSCLE_GROUPS, EQUIPMENT_TYPES } from './data.js';
 import { PLATE_MODES, resolvePlates, getPlateBadgeText, renderPlateVisualizerSvg, formatKg } from './plates.js';
 import { storage, DEFAULT_START_DATE } from './storage.js';
+import { computeGamification, evaluateSessionXpGain, XP_RULES } from './gamification.js';
 import {
   renderWeightChart,
   renderExerciseProgressionChart,
@@ -61,6 +62,23 @@ const state = {
     intervalId: null
   },
 
+  isoTimer: {
+    active: false,
+    exIdx: -1,
+    setIdx: -1,
+    phase: 'idle', // 'idle' | 'prep' | 'work'
+    prepEndMs: 0,
+    workStartMs: 0,
+    elapsedSec: 0,
+    targetMinSec: 30,
+    targetMaxSec: 30,
+    targetLabel: '30s',
+    targetHitNotified: false,
+    lastPrepSecShown: 5,
+    intervalId: null
+  },
+
+  pwaUpdateReady: false,
   audioCtx: null,
   saveWorkoutTimer: null
 };
@@ -73,6 +91,7 @@ const dom = {
   modalTitle: document.getElementById('modal-title'),
   modalBody: document.getElementById('modal-body'),
   btnModalClose: document.getElementById('btn-modal-close'),
+  pwaUpdateBanner: document.getElementById('pwa-update-banner'),
   toastContainer: document.getElementById('toast-container'),
   hiddenImportFile: document.getElementById('hidden-import-file'),
 
@@ -221,9 +240,19 @@ document.addEventListener('visibilitychange', () => {
 });
 
 // ============================================================================
-// WEB AUDIO API — BIP CURTO AO FINAL DO DESCANSO
+// VIBRAÇÃO SEGURA & WEB AUDIO API — BIPS E ALERTAS DE TEMPO
 // ============================================================================
-function playTimerBeep() {
+function triggerVibration(pattern = [150, 80, 150]) {
+  try {
+    if (typeof navigator !== 'undefined' && 'vibrate' in navigator && typeof navigator.vibrate === 'function') {
+      navigator.vibrate(pattern);
+    }
+  } catch {
+    // Fallback silencioso em iOS/desktop sem suporte à Vibration API
+  }
+}
+
+function playTimerBeep(kind = 'rest') {
   if (!state.settings?.timerSound) return;
   try {
     const AudioContextClass = window.AudioContext || window.webkitAudioContext;
@@ -232,21 +261,342 @@ function playTimerBeep() {
     if (state.audioCtx.state === 'suspended') state.audioCtx.resume();
 
     const now = state.audioCtx.currentTime;
-    [0, 0.19].forEach((offset, i) => {
+    const patterns = {
+      rest: [
+        { offset: 0, freq: 880, dur: 0.16, gain: 0.22 },
+        { offset: 0.19, freq: 1175, dur: 0.17, gain: 0.22 }
+      ],
+      'iso-prep-start': [
+        { offset: 0, freq: 660, dur: 0.09, gain: 0.14 }
+      ],
+      'iso-prep-tick': [
+        { offset: 0, freq: 520, dur: 0.06, gain: 0.1 }
+      ],
+      'iso-work-start': [
+        { offset: 0, freq: 880, dur: 0.12, gain: 0.2 },
+        { offset: 0.14, freq: 1320, dur: 0.18, gain: 0.24 }
+      ],
+      'iso-target': [
+        { offset: 0, freq: 880, dur: 0.11, gain: 0.2 },
+        { offset: 0.13, freq: 1175, dur: 0.11, gain: 0.22 },
+        { offset: 0.26, freq: 1568, dur: 0.2, gain: 0.24 }
+      ]
+    };
+
+    const notes = patterns[kind] || patterns.rest;
+    notes.forEach((n) => {
       const osc = state.audioCtx.createOscillator();
       const gain = state.audioCtx.createGain();
       osc.type = 'sine';
-      osc.frequency.setValueAtTime(i === 0 ? 880 : 1175, now + offset);
-      gain.gain.setValueAtTime(0.001, now + offset);
-      gain.gain.exponentialRampToValueAtTime(0.22, now + offset + 0.02);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.16);
+      osc.frequency.setValueAtTime(n.freq, now + n.offset);
+      gain.gain.setValueAtTime(0.001, now + n.offset);
+      gain.gain.exponentialRampToValueAtTime(n.gain, now + n.offset + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + n.offset + n.dur);
       osc.connect(gain);
       gain.connect(state.audioCtx.destination);
-      osc.start(now + offset);
-      osc.stop(now + offset + 0.17);
+      osc.start(now + n.offset);
+      osc.stop(now + n.offset + n.dur + 0.015);
     });
   } catch {
     // Fallback silencioso se áudio for bloqueado
+  }
+}
+
+async function copyTextToClipboard(text) {
+  const value = String(text ?? '');
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(value);
+      return true;
+    }
+  } catch {
+    // Cai para fallback com textarea
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = value;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, value.length);
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return Boolean(ok);
+  } catch {
+    return false;
+  }
+}
+
+// ============================================================================
+// DETECÇÃO E CRONÔMETRO DE ISOMETRIA POR SÉRIE
+// ============================================================================
+function isIsometricExercise(ex) {
+  if (!ex) return false;
+  if (ex.trackingType === 'time_seconds' || ex.isIsometric) return true;
+  const target = String(ex.repsTarget || '');
+  if (/\d+\s*(?:s|seg|segs|segundo|segundos)(?:\b|\/|$)/i.test(target)) return true;
+  const name = String(ex.exerciseName || ex.name || '');
+  if (/\b(prancha|isom[eé]tri|wall\s*sit)\b/i.test(name)) return true;
+  return false;
+}
+
+function parseIsoTarget(repsTarget, fallbackSec = 30) {
+  const text = String(repsTarget || '');
+  const rangeMatch = text.match(/(\d+)\s*[-–a]\s*(\d+)\s*(?:s|seg|segs|segundo|segundos)(?:\b|\/|$)/i);
+  if (rangeMatch) {
+    const min = Math.max(1, Number(rangeMatch[1]));
+    const max = Math.max(min, Number(rangeMatch[2]));
+    return { min, max, label: `${min}–${max}s` };
+  }
+  const singleMatch = text.match(/(\d+)\s*(?:s|seg|segs|segundo|segundos)(?:\b|\/|$)/i);
+  if (singleMatch) {
+    const val = Math.max(1, Number(singleMatch[1]));
+    return { min: val, max: val, label: `${val}s` };
+  }
+  const fb = Math.max(5, Math.round(Number(fallbackSec) || 30));
+  return { min: fb, max: fb, label: `${fb}s` };
+}
+
+function buildIsoTimerPanelHtml() {
+  const iso = state.isoTimer;
+  if (!iso.active) return '';
+  if (iso.phase === 'prep') {
+    const remSec = Math.max(1, Math.ceil((iso.prepEndMs - Date.now()) / 1000));
+    return `
+      <div class="iso-timer-panel is-prep" id="active-iso-panel">
+        <div class="iso-timer-readout">
+          <span class="iso-timer-phase">⏳ Prepare-se</span>
+          <strong class="iso-timer-clock" id="iso-clock-val">${remSec}s</strong>
+          <span class="iso-timer-target">Meta: ${esc(iso.targetLabel)}</span>
+        </div>
+        <div class="iso-timer-actions">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-iso-skip-prep">Iniciar já</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-iso-cancel">Cancelar</button>
+        </div>
+      </div>
+    `;
+  }
+
+  const hit = iso.elapsedSec >= iso.targetMinSec;
+  return `
+    <div class="iso-timer-panel ${hit ? 'is-target-hit' : ''}" id="active-iso-panel">
+      <div class="iso-timer-readout">
+        <span class="iso-timer-phase" id="iso-phase-label">${hit ? '🎯 Meta atingida!' : '⏱ Segure!'}</span>
+        <strong class="iso-timer-clock" id="iso-clock-val">${iso.elapsedSec}s</strong>
+        <span class="iso-timer-target">Meta: ${esc(iso.targetLabel)}</span>
+      </div>
+      <div class="iso-timer-actions">
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-iso-stop-fill">■ Parar</button>
+        <button type="button" class="btn btn-success btn-sm" id="btn-iso-finish-set">✓ Concluir</button>
+      </div>
+    </div>
+  `;
+}
+
+function bindIsoTimerPanelButtons() {
+  document.getElementById('btn-iso-skip-prep')?.addEventListener('click', () => {
+    if (state.isoTimer.active && state.isoTimer.phase === 'prep') {
+      transitionIsoToWork();
+    }
+  });
+  document.getElementById('btn-iso-cancel')?.addEventListener('click', () => {
+    stopIsoTimer({ applyResult: false, markDone: false });
+  });
+  document.getElementById('btn-iso-stop-fill')?.addEventListener('click', () => {
+    stopIsoTimer({ applyResult: true, markDone: false });
+  });
+  document.getElementById('btn-iso-finish-set')?.addEventListener('click', () => {
+    stopIsoTimer({ applyResult: true, markDone: true });
+  });
+}
+
+function mountIsoTimerPanelInRow(exIdx, setIdx) {
+  dom.main.querySelectorAll('.iso-timer-panel').forEach((el) => el.remove());
+  dom.main.querySelectorAll('[data-iso-start]').forEach((btn) => {
+    btn.classList.remove('is-running', 'is-target-hit');
+    btn.textContent = '▶';
+    btn.setAttribute('aria-label', 'Iniciar cronômetro de isometria');
+  });
+
+  if (!state.isoTimer.active) return;
+
+  const row = dom.main.querySelector(`[data-set-row="${exIdx}-${setIdx}"]`);
+  if (!row) return;
+
+  const playBtn = row.querySelector(`[data-iso-start="${exIdx}-${setIdx}"]`);
+  if (playBtn) {
+    playBtn.classList.add('is-running');
+    playBtn.classList.toggle('is-target-hit', state.isoTimer.phase === 'work' && state.isoTimer.elapsedSec >= state.isoTimer.targetMinSec);
+    playBtn.textContent = '■';
+    playBtn.setAttribute('aria-label', 'Parar cronômetro de isometria');
+  }
+
+  row.insertAdjacentHTML('beforeend', buildIsoTimerPanelHtml());
+  bindIsoTimerPanelButtons();
+}
+
+function transitionIsoToWork() {
+  const iso = state.isoTimer;
+  if (!iso.active) return;
+  iso.phase = 'work';
+  iso.workStartMs = Date.now();
+  iso.elapsedSec = 0;
+  iso.targetHitNotified = false;
+  playTimerBeep('iso-work-start');
+  triggerVibration([150, 80, 150]);
+  mountIsoTimerPanelInRow(iso.exIdx, iso.setIdx);
+}
+
+function startIsoTimer(exIdx, setIdx) {
+  const wk = state.activeWorkout;
+  const ex = wk?.exercises?.[exIdx];
+  const setObj = ex?.sets?.[setIdx];
+  if (!ex || !setObj) return;
+
+  // Se já está rodando nesta mesma série, para e preenche (se já estiver contando) ou cancela (se em preparo)
+  if (state.isoTimer.active && state.isoTimer.exIdx === exIdx && state.isoTimer.setIdx === setIdx) {
+    const shouldApply = state.isoTimer.phase === 'work';
+    stopIsoTimer({ applyResult: shouldApply, markDone: false });
+    return;
+  }
+
+  if (state.isoTimer.active) {
+    stopIsoTimer({ applyResult: false, markDone: false });
+  }
+
+  const fallbackSec = ex.trackingType === 'time_seconds' ? setObj.seconds : setObj.reps;
+  const target = parseIsoTarget(ex.repsTarget, fallbackSec || 30);
+
+  state.isoTimer.active = true;
+  state.isoTimer.exIdx = exIdx;
+  state.isoTimer.setIdx = setIdx;
+  state.isoTimer.phase = 'prep';
+  state.isoTimer.prepEndMs = Date.now() + 5000;
+  state.isoTimer.workStartMs = 0;
+  state.isoTimer.elapsedSec = 0;
+  state.isoTimer.targetMinSec = target.min;
+  state.isoTimer.targetMaxSec = target.max;
+  state.isoTimer.targetLabel = target.label;
+  state.isoTimer.targetHitNotified = false;
+  state.isoTimer.lastPrepSecShown = 5;
+
+  playTimerBeep('iso-prep-start');
+  triggerVibration(60);
+  mountIsoTimerPanelInRow(exIdx, setIdx);
+
+  state.isoTimer.intervalId = setInterval(tickIsoTimer, 100);
+}
+
+function tickIsoTimer() {
+  const iso = state.isoTimer;
+  if (!iso.active) return;
+
+  if (iso.phase === 'prep') {
+    const remMs = iso.prepEndMs - Date.now();
+    if (remMs <= 0) {
+      transitionIsoToWork();
+      return;
+    }
+    const remSec = Math.ceil(remMs / 1000);
+    if (remSec !== iso.lastPrepSecShown) {
+      iso.lastPrepSecShown = remSec;
+      if (remSec <= 3 && remSec >= 1) {
+        playTimerBeep('iso-prep-tick');
+      }
+      const clockEl = document.getElementById('iso-clock-val');
+      if (clockEl) clockEl.textContent = `${remSec}s`;
+    }
+    return;
+  }
+
+  if (iso.phase === 'work') {
+    const elapsedSec = Math.max(0, Math.floor((Date.now() - iso.workStartMs) / 1000));
+    if (elapsedSec !== iso.elapsedSec) {
+      iso.elapsedSec = elapsedSec;
+      const clockEl = document.getElementById('iso-clock-val');
+      if (clockEl) clockEl.textContent = `${elapsedSec}s`;
+
+      if (!iso.targetHitNotified && elapsedSec >= iso.targetMinSec) {
+        iso.targetHitNotified = true;
+        playTimerBeep('iso-target');
+        triggerVibration([150, 80, 150]);
+        const panel = document.getElementById('active-iso-panel');
+        panel?.classList.add('is-target-hit');
+        const phaseLbl = document.getElementById('iso-phase-label');
+        if (phaseLbl) phaseLbl.textContent = '🎯 Meta atingida!';
+        const playBtn = dom.main.querySelector(`[data-iso-start="${iso.exIdx}-${iso.setIdx}"]`);
+        playBtn?.classList.add('is-target-hit');
+        showToast(`🎯 Meta de ${iso.targetMinSec}s atingida! Pode continuar segurando.`, 'success');
+      }
+    }
+  }
+}
+
+async function stopIsoTimer({ applyResult = false, markDone = false } = {}) {
+  const iso = state.isoTimer;
+  if (iso.intervalId) {
+    clearInterval(iso.intervalId);
+    iso.intervalId = null;
+  }
+
+  const wasActive = iso.active;
+  const exIdx = iso.exIdx;
+  const setIdx = iso.setIdx;
+  const phase = iso.phase;
+  const workStartMs = iso.workStartMs;
+  const elapsedSec = iso.elapsedSec;
+
+  iso.active = false;
+  iso.exIdx = -1;
+  iso.setIdx = -1;
+  iso.phase = 'idle';
+
+  dom.main.querySelectorAll('.iso-timer-panel').forEach((el) => el.remove());
+  dom.main.querySelectorAll('[data-iso-start]').forEach((btn) => {
+    btn.classList.remove('is-running', 'is-target-hit');
+    btn.textContent = '▶';
+    btn.setAttribute('aria-label', 'Iniciar cronômetro de isometria');
+  });
+
+  if (!wasActive || !applyResult || phase !== 'work') return;
+
+  const wk = state.activeWorkout;
+  const ex = wk?.exercises?.[exIdx];
+  const setObj = ex?.sets?.[setIdx];
+  if (!ex || !setObj) return;
+
+  const measuredSec = Math.max(1, elapsedSec || Math.round((Date.now() - workStartMs) / 1000));
+  const targetField = ex.trackingType === 'time_seconds' ? 'seconds' : 'reps';
+  setObj[targetField] = measuredSec;
+
+  const inputEl = dom.main.querySelector(
+    `.set-input[data-field="${targetField}"][data-ex="${exIdx}"][data-set="${setIdx}"]`
+  );
+  if (inputEl) {
+    inputEl.value = String(measuredSec);
+  }
+
+  if (markDone) {
+    setObj.done = true;
+    recomputeWorkoutExercisePRs(ex);
+    await storage.saveActiveWorkout(wk);
+    syncExerciseSetRowsDOM(exIdx);
+    startRestTimer(ex.restSec, ex.exerciseName);
+    if (setObj.isPR) {
+      showToast(`🏆 Novo PR em ${ex.exerciseName}: ${formatSetRecordLabel(setObj, ex.trackingType)}!`, 'pr');
+    } else {
+      showToast(`Série ${setIdx + 1} concluída (${measuredSec}s)!`, 'success');
+    }
+  } else {
+    if (setObj.done) {
+      recomputeWorkoutExercisePRs(ex);
+      syncExerciseSetRowsDOM(exIdx);
+    }
+    await storage.saveActiveWorkout(wk);
+    showToast(`⏱ ${measuredSec}s registrados na Série ${setIdx + 1}. Toque em ✓ para concluir.`, 'info');
   }
 }
 
@@ -295,10 +645,8 @@ function tickRestTimer() {
     dom.restClock.textContent = '00:00';
     dom.restProgress.style.width = '0%';
     stopRestTimer(true);
-    playTimerBeep();
-    if (navigator.vibrate) {
-      try { navigator.vibrate([120, 80, 120]); } catch { /* ignore */ }
-    }
+    playTimerBeep('rest');
+    triggerVibration([150, 80, 150]);
     showToast('Descanso concluído! Próxima série 💪', 'success');
     return;
   }
@@ -815,7 +1163,7 @@ function renderHeaderAuth() {
     <div class="header-user-box">
       <button type="button" class="user-avatar-btn" id="btn-header-account" title="${esc(user.displayName || user.email)} (${esc(sync.full)})">
         ${renderAvatarHtml(user, false)}
-        <span class="hide-md">${esc(firstName)}</span>
+        <span class="user-name-label hide-sm">${esc(firstName)}</span>
       </button>
       <span class="sync-pill ${sync.cls}" title="${esc(sync.full)}">
         <span class="hide-md">${esc(sync.full)}</span>
@@ -1243,13 +1591,23 @@ async function startWorkout(routineId) {
 
   const workoutItems = routine.items.map((item) => {
     const ex = state.exerciseMap.get(item.exerciseId);
-    const trackingType = item.trackingType || ex?.trackingType || 'weight_reps';
+    let trackingType = item.trackingType || ex?.trackingType || 'weight_reps';
     const plateMode = item.plateMode ?? ex?.plateMode ?? 'none';
+
+    const detectedIso = isIsometricExercise({
+      exerciseName: ex?.name,
+      repsTarget: item.repsTarget,
+      trackingType,
+      isIsometric: ex?.isIsometric
+    });
+    if (detectedIso && trackingType !== 'time_seconds' && Number(item.load ?? ex?.defaultLoad ?? 0) === 0) {
+      trackingType = 'time_seconds';
+    }
 
     // Pré-carrega carga da última sessão se houver, senão carga da rotina
     let initialLoad = Number(item.load ?? ex?.defaultLoad ?? 0);
     let initialReps = 12;
-    let initialSeconds = 40;
+    let initialSeconds = parseIsoTarget(item.repsTarget, 30).min;
 
     for (const sess of state.sessions) {
       const prevEx = (sess.exercises || []).find((e) => e.exerciseId === item.exerciseId);
@@ -1323,6 +1681,44 @@ function startElapsedClockLoop() {
   }, 1000);
 }
 
+function renderXpCompactCardHtml(gam) {
+  const weeklyText = gam.weeklyBonusAchievedThisWeek
+    ? `✓ Bônus semanal (+${XP_RULES.WEEKLY_GOAL_BONUS} XP) garantido! (${gam.currentWeekWorkouts}/${gam.weeklyBonusTarget})`
+    : gam.remainingForWeeklyBonus === 1
+    ? `Falta 1 treino nesta semana p/ bônus de +${XP_RULES.WEEKLY_GOAL_BONUS} XP (${gam.currentWeekWorkouts}/${gam.weeklyBonusTarget})`
+    : `Faltam ${gam.remainingForWeeklyBonus} treinos nesta semana p/ bônus de +${XP_RULES.WEEKLY_GOAL_BONUS} XP (${gam.currentWeekWorkouts}/${gam.weeklyBonusTarget})`;
+
+  return `
+    <section class="card xp-card" aria-label="Nível e XP">
+      <div class="xp-card-top">
+        <div class="xp-level-identity">
+          <div class="xp-level-badge">
+            <small>Nv.</small>
+            <strong>${gam.level}</strong>
+          </div>
+          <div>
+            <h3 class="xp-rank-title">
+              <span>${gam.rankIcon} ${esc(gam.rank)}</span>
+              <span class="badge badge-purple">${gam.totalXp.toLocaleString('pt-BR')} XP total</span>
+            </h3>
+            <div class="xp-total-sub">Faltam <strong>${gam.xpRemainingForNext} XP</strong> para o Nível ${gam.level + 1}</div>
+          </div>
+        </div>
+        <span class="xp-weekly-pill ${gam.weeklyBonusAchievedThisWeek ? 'is-complete' : ''}">
+          ${esc(weeklyText)}
+        </span>
+      </div>
+      <div class="xp-progress-track" role="progressbar" aria-valuenow="${gam.progressPct}" aria-valuemin="0" aria-valuemax="100">
+        <div class="xp-progress-fill" style="width:${gam.progressPct}%"></div>
+      </div>
+      <div class="xp-progress-meta">
+        <span>Progresso do nível: <strong>${gam.xpIntoLevel} / ${gam.xpNeededForNext} XP</strong></span>
+        <span>${gam.progressPct}%</span>
+      </div>
+    </section>
+  `;
+}
+
 function renderTrainTab() {
   if (state.activeWorkout) {
     renderActiveWorkoutView();
@@ -1331,6 +1727,7 @@ function renderTrainTab() {
 
   const phase = getPhaseStatus();
   const stats = computeConsistencyStats();
+  const gam = computeGamification(state.sessions, state.weights);
 
   dom.main.innerHTML = `
     <div class="section-stack">
@@ -1347,6 +1744,9 @@ function renderTrainTab() {
         </div>
         <button type="button" class="btn btn-secondary btn-sm" id="btn-phase-edit-date">Alterar início</button>
       </section>
+
+      <!-- Card Compacto de Nível & XP -->
+      ${renderXpCompactCardHtml(gam)}
 
       <div class="section-header">
         <div>
@@ -1498,8 +1898,15 @@ function renderActiveWorkoutView() {
                 ${ex.sets
                   .map((s, setIdx) => {
                     const isSingle = ex.trackingType !== 'weight_reps';
+                    const isIso = isIsometricExercise(ex);
+                    const isThisIsoRunning =
+                      state.isoTimer.active && state.isoTimer.exIdx === exIdx && state.isoTimer.setIdx === setIdx;
+                    const isThisIsoTargetHit =
+                      isThisIsoRunning &&
+                      state.isoTimer.phase === 'work' &&
+                      state.isoTimer.elapsedSec >= state.isoTimer.targetMinSec;
                     return `
-                      <div class="set-row ${isSingle ? 'single-metric' : ''} ${s.done ? 'is-done' : ''}" data-set-row="${exIdx}-${setIdx}">
+                      <div class="set-row ${isSingle ? 'single-metric' : ''} ${isIso ? 'has-iso-timer' : ''} ${s.done ? 'is-done' : ''}" data-set-row="${exIdx}-${setIdx}">
                         <div class="set-index">${setIdx + 1}</div>
                         ${
                           ex.trackingType === 'weight_reps'
@@ -1516,8 +1923,8 @@ function renderActiveWorkoutView() {
                             : ex.trackingType === 'reps_only'
                             ? `
                           <div class="set-input-group">
-                            <label>Repetições</label>
-                            <input type="number" inputmode="numeric" step="1" min="0" max="200" class="set-input" data-field="reps" data-ex="${exIdx}" data-set="${setIdx}" value="${s.reps}" />
+                            <label>${isIso ? 'Tempo (segundos)' : 'Repetições'}</label>
+                            <input type="number" inputmode="numeric" step="1" min="0" max="600" class="set-input" data-field="reps" data-ex="${exIdx}" data-set="${setIdx}" value="${s.reps}" />
                           </div>
                         `
                             : `
@@ -1526,6 +1933,19 @@ function renderActiveWorkoutView() {
                             <input type="number" inputmode="numeric" step="1" min="0" max="600" class="set-input" data-field="seconds" data-ex="${exIdx}" data-set="${setIdx}" value="${s.seconds}" />
                           </div>
                         `
+                        }
+                        ${
+                          isIso
+                            ? `
+                          <button
+                            type="button"
+                            class="iso-play-btn ${isThisIsoRunning ? 'is-running' : ''} ${isThisIsoTargetHit ? 'is-target-hit' : ''}"
+                            data-iso-start="${exIdx}-${setIdx}"
+                            title="Cronômetro de isometria (5s preparo + contagem)"
+                            aria-label="${isThisIsoRunning ? 'Parar cronômetro de isometria' : 'Iniciar cronômetro de isometria'}"
+                          >${isThisIsoRunning ? '■' : '▶'}</button>
+                        `
+                            : ''
                         }
                         <button
                           type="button"
@@ -1536,6 +1956,7 @@ function renderActiveWorkoutView() {
                         >
                           <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
                         </button>
+                        ${isThisIsoRunning ? buildIsoTimerPanelHtml() : ''}
                         ${
                           s.isPR
                             ? `<div class="set-pr-row"><span class="badge badge-pr">🏆 Novo PR! (${formatSetRecordLabel(s, ex.trackingType)})</span></div>`
@@ -1665,6 +2086,7 @@ function bindActiveWorkoutEvents() {
 
   document.getElementById('btn-discard-workout')?.addEventListener('click', async () => {
     if (!confirm('Descartar o treino em andamento sem salvar?')) return;
+    await stopIsoTimer({ applyResult: false, markDone: false });
     state.activeWorkout = null;
     await storage.clearActiveWorkout();
     stopRestTimer(true);
@@ -1673,6 +2095,17 @@ function bindActiveWorkoutEvents() {
     renderApp();
     showToast('Treino descartado.', 'info');
   });
+
+  dom.main.querySelectorAll('[data-iso-start]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const [exIdx, setIdx] = btn.dataset.isoStart.split('-').map(Number);
+      startIsoTimer(exIdx, setIdx);
+    });
+  });
+
+  if (state.isoTimer.active) {
+    bindIsoTimerPanelButtons();
+  }
 
   dom.main.querySelectorAll('[data-ex-info]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -1762,6 +2195,7 @@ function bindActiveWorkoutEvents() {
 
   dom.main.querySelectorAll('[data-add-set]').forEach((btn) => {
     btn.addEventListener('click', async () => {
+      await stopIsoTimer({ applyResult: false, markDone: false });
       const exIdx = Number(btn.dataset.addSet);
       const ex = wk.exercises[exIdx];
       const last = ex.sets[ex.sets.length - 1] || { weight: 0, reps: 10, seconds: 30 };
@@ -1773,6 +2207,7 @@ function bindActiveWorkoutEvents() {
 
   dom.main.querySelectorAll('[data-remove-set]').forEach((btn) => {
     btn.addEventListener('click', async () => {
+      await stopIsoTimer({ applyResult: false, markDone: false });
       const exIdx = Number(btn.dataset.removeSet);
       const ex = wk.exercises[exIdx];
       if (ex.sets.length <= 1) return;
@@ -1791,9 +2226,56 @@ function bindActiveWorkoutEvents() {
   });
 }
 
+function renderSessionXpBreakdownHtml(xpEval) {
+  return `
+    ${
+      xpEval.leveledUp
+        ? `
+      <div class="level-up-banner" role="status">
+        <strong>🎉 LEVEL UP! Nível ${xpEval.before.level} → Nível ${xpEval.after.level}</strong>
+        <span>${xpEval.after.rankIcon} Patente ${xpEval.rankUp ? 'desbloqueada: ' : 'atual: '}<strong>${esc(xpEval.after.rank)}</strong></span>
+      </div>
+    `
+        : ''
+    }
+    <div class="xp-session-box">
+      <div class="xp-session-head">
+        <strong style="font-size:0.9rem;">Recompensa de XP da Sessão</strong>
+        <span class="xp-session-gain">+${xpEval.totalGain} XP</span>
+      </div>
+      <div class="xp-session-lines">
+        <span class="badge badge-primary">+${xpEval.workoutXp} XP Treino</span>
+        ${
+          xpEval.completedExercisesCount > 0
+            ? `<span class="badge">+${xpEval.exercisesXp} XP (${xpEval.completedExercisesCount} ex. completos)</span>`
+            : ''
+        }
+        ${
+          xpEval.prsCount > 0
+            ? `<span class="badge badge-pr">🏆 +${xpEval.prsXp} XP (${xpEval.prsCount} PR${xpEval.prsCount > 1 ? 's' : ''})</span>`
+            : ''
+        }
+        ${
+          xpEval.weeklyBonusXp > 0
+            ? `<span class="badge badge-success">🔥 +${xpEval.weeklyBonusXp} XP Meta Semanal</span>`
+            : ''
+        }
+      </div>
+      <div style="font-size:0.78rem;color:var(--text-muted);">
+        Após salvar: <strong>Nv. ${xpEval.after.level} (${esc(xpEval.after.rank)})</strong> · ${xpEval.after.xpIntoLevel}/${xpEval.after.xpNeededForNext} XP (${xpEval.after.progressPct}%)
+      </div>
+      <div class="xp-progress-track">
+        <div class="xp-progress-fill" style="width:${xpEval.after.progressPct}%"></div>
+      </div>
+    </div>
+  `;
+}
+
 function openFinishWorkoutModal() {
   const wk = state.activeWorkout;
   if (!wk) return;
+
+  stopIsoTimer({ applyResult: false, markDone: false });
 
   // Recalcula PRs de todos os exercícios antes do relatório
   const prsAchieved = [];
@@ -1829,6 +2311,13 @@ function openFinishWorkoutModal() {
   let selectedEffort = 4;
   let selectedLumbar = 'Sem dor';
 
+  const candidateSession = {
+    date: toLocalIsoDate(new Date()),
+    prs: prsAchieved,
+    exercises: wk.exercises
+  };
+  const xpPreview = evaluateSessionXpGain(state.sessions, state.weights, candidateSession);
+
   openModal(
     'Finalizar Treino & Relatório',
     `
@@ -1846,6 +2335,8 @@ function openFinishWorkoutModal() {
           <strong class="kpi-value">${Math.round(totalVolume)} kg</strong>
         </div>
       </div>
+
+      ${renderSessionXpBreakdownHtml(xpPreview)}
 
       ${
         prsAchieved.length > 0
@@ -1909,6 +2400,7 @@ function openFinishWorkoutModal() {
 
   document.getElementById('btn-confirm-save-session')?.addEventListener('click', async () => {
     const notes = document.getElementById('finish-notes').value.trim();
+    const prevSessions = [...state.sessions];
     const session = {
       date: toLocalIsoDate(new Date()),
       startedAt: new Date(wk.startedAt).toISOString(),
@@ -1932,7 +2424,9 @@ function openFinishWorkoutModal() {
       }))
     };
 
-    await storage.saveSession(session);
+    const xpEarned = evaluateSessionXpGain(prevSessions, state.weights, session);
+
+    const savedSession = await storage.saveSession(session);
     state.sessions = await storage.getSessions();
     state.activeWorkout = null;
     await storage.clearActiveWorkout();
@@ -1940,14 +2434,43 @@ function openFinishWorkoutModal() {
     await releaseWakeLock();
     if (state.elapsedIntervalId) clearInterval(state.elapsedIntervalId);
 
-    closeModal();
     state.tab = 'reports';
     renderApp();
+
+    if (xpEarned.leveledUp) {
+      triggerVibration([120, 70, 180]);
+    }
+
+    openModal(
+      xpEarned.leveledUp ? '🎉 Level Up & Treino Salvo!' : 'Treino Concluído!',
+      `
+        ${renderSessionXpBreakdownHtml(xpEarned)}
+        <div class="card-subtle" style="font-size:0.84rem;color:var(--text-muted);display:flex;flex-direction:column;gap:4px;">
+          <strong style="color:var(--text);">${esc(savedSession.routineName)}</strong>
+          <span>${formatBrDate(savedSession.date)} · ${savedSession.durationMin} min · ${savedSession.completedSets}/${savedSession.totalSets} séries · ${savedSession.totalVolumeKg} kg</span>
+          <span>Lombar: ${esc(savedSession.lumbarStatus)} · Esforço: ${savedSession.effort}/5</span>
+        </div>
+        <div class="form-grid-2">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-post-copy-session">📋 Copiar Sessão</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-post-close-reports">Ver Relatórios</button>
+        </div>
+      `
+    );
+
+    document.getElementById('btn-post-copy-session')?.addEventListener('click', async () => {
+      const ok = await copyTextToClipboard(formatSessionSummaryText(savedSession));
+      showToast(ok ? 'Resumo copiado!' : 'Não foi possível copiar o resumo.', ok ? 'success' : 'error');
+    });
+
+    document.getElementById('btn-post-close-reports')?.addEventListener('click', closeModal);
+
     showToast(
-      prsAchieved.length > 0
-        ? `Sessão salva com ${prsAchieved.length} novo(s) PR(s)! 🏆`
-        : 'Relatório de sessão salvo com sucesso!',
-      prsAchieved.length > 0 ? 'pr' : 'success'
+      xpEarned.leveledUp
+        ? `🎉 Level Up! Nv. ${xpEarned.after.level} (${xpEarned.after.rank}) · +${xpEarned.totalGain} XP!`
+        : prsAchieved.length > 0
+        ? `Sessão salva (+${xpEarned.totalGain} XP) com ${prsAchieved.length} PR(s)! 🏆`
+        : `Sessão salva! +${xpEarned.totalGain} XP ganhos.`,
+      xpEarned.leveledUp || prsAchieved.length > 0 ? 'pr' : 'success'
     );
   });
 }
@@ -2455,11 +2978,190 @@ function openExercisePickerModal(onPick) {
 }
 
 // ============================================================================
-// ABA 3: RELATÓRIOS (CONSISTÊNCIA, HEATMAP, PRs, HISTÓRICO E PROGRESSÃO)
+// ABA 3: RELATÓRIOS (CONSISTÊNCIA, XP, COPIAR RESUMO, HEATMAP, PRs E HISTÓRICO)
 // ============================================================================
+function formatSessionSetsInlineText(ex) {
+  const done = (ex.sets || []).filter((s) => s.done);
+  if (done.length === 0) return '';
+  return done
+    .map((s) => `${formatSetRecordLabel(s, ex.trackingType)}${s.isPR ? ' (PR)' : ''}`)
+    .join(', ');
+}
+
+function formatSessionSummaryText(sess) {
+  const lines = [];
+  lines.push(`🏋️ FernwehTrack — Sessão de Treino`);
+  lines.push(`Treino: ${sess.routineName}`);
+  lines.push(
+    `Data: ${formatBrDate(sess.date)} | Duração: ${sess.durationMin || 1} min | Séries: ${sess.completedSets}/${sess.totalSets} | Volume: ${sess.totalVolumeKg || 0} kg`
+  );
+  lines.push(`Esforço: ${sess.effort || 3}/5 | Lombar: ${sess.lumbarStatus || 'Sem dor'}`);
+
+  if (sess.prs && sess.prs.length > 0) {
+    lines.push(`PRs batidos: ${sess.prs.map((p) => `${p.exerciseName} (${p.label})`).join('; ')}`);
+  }
+
+  const exLines = (sess.exercises || [])
+    .map((ex) => {
+      const setsStr = formatSessionSetsInlineText(ex);
+      return setsStr ? `• ${ex.exerciseName}: ${setsStr}` : '';
+    })
+    .filter(Boolean);
+
+  if (exLines.length > 0) {
+    lines.push('');
+    lines.push('Exercícios:');
+    lines.push(...exLines);
+  }
+
+  if (sess.notes) {
+    lines.push('');
+    lines.push(`Notas: ${sess.notes}`);
+  }
+
+  return lines.join('\n');
+}
+
+function formatReportsSummaryText() {
+  const gam = computeGamification(state.sessions, state.weights);
+  const phase = getPhaseStatus();
+  const lines = [];
+
+  lines.push(`📊 Resumo FernwehTrack (${formatBrDate(toLocalIsoDate(new Date()))})`);
+  lines.push(
+    `Nível ${gam.level} · ${gam.rank} · ${gam.totalXp} XP acumulados (${gam.xpIntoLevel}/${gam.xpNeededForNext} XP p/ Nv. ${gam.level + 1})`
+  );
+  lines.push(`Fase atual: ${phase.title}`);
+
+  const recentSessions = state.sessions.slice(0, 5);
+  lines.push('');
+  if (recentSessions.length === 0) {
+    lines.push('Últimas sessões: nenhum treino concluído registrado ainda.');
+  } else {
+    lines.push(`Últimas ${recentSessions.length} sessões:`);
+    recentSessions.forEach((sess, idx) => {
+      const prText =
+        sess.prs && sess.prs.length > 0
+          ? ` | PRs: ${sess.prs.map((p) => `${p.exerciseName} (${p.label})`).join(', ')}`
+          : '';
+      lines.push(
+        `\n${idx + 1}) ${formatBrDate(sess.date)} — ${sess.routineName} (${sess.durationMin || 1} min, Lombar: ${sess.lumbarStatus || 'Sem dor'})${prText}`
+      );
+      const exLines = (sess.exercises || [])
+        .map((ex) => {
+          const setsStr = formatSessionSetsInlineText(ex);
+          return setsStr ? `   • ${ex.exerciseName}: ${setsStr}` : '';
+        })
+        .filter(Boolean);
+      if (exLines.length > 0) {
+        lines.push(...exLines);
+      } else {
+        lines.push('   • Nenhuma série marcada.');
+      }
+    });
+  }
+
+  const sortedWeights = [...state.weights].sort(
+    (a, b) => a.date.localeCompare(b.date) || (a.createdAt || 0) - (b.createdAt || 0)
+  );
+  lines.push('');
+  if (sortedWeights.length === 0) {
+    lines.push('Peso corporal: nenhum registro salvo.');
+  } else {
+    const first = sortedWeights[0];
+    const latest = sortedWeights[sortedWeights.length - 1];
+    const prev = sortedWeights.length >= 2 ? sortedWeights[sortedWeights.length - 2] : null;
+    const totalDelta = Number(latest.weightKg) - Number(first.weightKg);
+    const recentDelta = prev ? Number(latest.weightKg) - Number(prev.weightKg) : null;
+    const ma7 = compute7DayMovingAverage(sortedWeights);
+    const latestMa7 = ma7.length > 0 ? ma7[ma7.length - 1] : null;
+    const goalKg = state.settings?.weightGoalKg ? Number(state.settings.weightGoalKg) : null;
+
+    lines.push('Evolução do peso corporal:');
+    lines.push(`• Peso atual (${formatBrDate(latest.date)}): ${formatDecimal(latest.weightKg, 1)} kg`);
+    if (recentDelta !== null) {
+      lines.push(`• Variação recente (vs ${formatBrDate(prev.date)}): ${formatSignedKg(recentDelta)}`);
+    }
+    if (sortedWeights.length >= 2) {
+      lines.push(`• Variação total (desde ${formatBrDate(first.date)}): ${formatSignedKg(totalDelta)}`);
+    }
+    if (latestMa7 !== null) {
+      lines.push(`• Média móvel 7 dias: ${formatDecimal(latestMa7, 1)} kg`);
+    }
+    if (goalKg !== null) {
+      const rem = goalKg - Number(latest.weightKg);
+      lines.push(
+        `• Meta: ${formatDecimal(goalKg, 1)} kg (${rem <= 0 ? 'atingida!' : `faltam ${formatDecimal(rem, 1)} kg`})`
+      );
+    }
+  }
+
+  return lines.join('\n');
+}
+
+function renderXpReportsBreakdownCardHtml(gam) {
+  const b = gam.breakdown;
+  return `
+    <section class="card xp-card" aria-label="Progresso de Nível e fontes de XP">
+      <div class="xp-card-top">
+        <div class="xp-level-identity">
+          <div class="xp-level-badge">
+            <small>Nv.</small>
+            <strong>${gam.level}</strong>
+          </div>
+          <div>
+            <h2 style="margin:0;font-size:1.05rem;font-weight:800;">${gam.rankIcon} ${esc(gam.rank)}</h2>
+            <div class="xp-total-sub">${gam.totalXp.toLocaleString('pt-BR')} XP acumulados · ${gam.xpIntoLevel}/${gam.xpNeededForNext} XP p/ Nv. ${gam.level + 1}</div>
+          </div>
+        </div>
+        <span class="xp-weekly-pill ${gam.weeklyBonusAchievedThisWeek ? 'is-complete' : ''}">
+          ${
+            gam.weeklyBonusAchievedThisWeek
+              ? `✓ Meta semanal batida (+${XP_RULES.WEEKLY_GOAL_BONUS} XP)`
+              : `Semana ISO: ${gam.currentWeekWorkouts}/${gam.weeklyBonusTarget} (+${XP_RULES.WEEKLY_GOAL_BONUS} XP)`
+          }
+        </span>
+      </div>
+
+      <div class="xp-progress-track">
+        <div class="xp-progress-fill" style="width:${gam.progressPct}%"></div>
+      </div>
+
+      <div class="xp-sources-grid">
+        <div class="xp-source-item">
+          <span class="xp-source-label">Treinos</span>
+          <strong class="xp-source-val">+${b.workoutsXp} XP</strong>
+          <span class="xp-source-sub">${b.workoutsCount} × ${XP_RULES.WORKOUT_COMPLETED} XP</span>
+        </div>
+        <div class="xp-source-item">
+          <span class="xp-source-label">Exercícios</span>
+          <strong class="xp-source-val">+${b.exercisesXp} XP</strong>
+          <span class="xp-source-sub">${b.completedExercisesCount} × ${XP_RULES.EXERCISE_COMPLETED} XP</span>
+        </div>
+        <div class="xp-source-item">
+          <span class="xp-source-label">PRs Batidos</span>
+          <strong class="xp-source-val">+${b.prsXp} XP</strong>
+          <span class="xp-source-sub">${b.prsCount} × ${XP_RULES.PERSONAL_RECORD} XP</span>
+        </div>
+        <div class="xp-source-item">
+          <span class="xp-source-label">Metas Semanais</span>
+          <strong class="xp-source-val">+${b.weeklyBonusesXp} XP</strong>
+          <span class="xp-source-sub">${b.weeklyBonusesCount} × ${XP_RULES.WEEKLY_GOAL_BONUS} XP</span>
+        </div>
+        <div class="xp-source-item">
+          <span class="xp-source-label">Pesagens (1/dia)</span>
+          <strong class="xp-source-val">+${b.weightsXp} XP</strong>
+          <span class="xp-source-sub">${b.scoredWeightDaysCount} × ${XP_RULES.WEIGHT_LOG_DAILY} XP</span>
+        </div>
+      </div>
+    </section>
+  `;
+}
+
 function renderReportsTab() {
   const consistency = computeConsistencyStats();
   const prs = computeAllPersonalRecords();
+  const gam = computeGamification(state.sessions, state.weights);
 
   // Seleciona automaticamente o primeiro exercício com dados no histórico
   if (!state.reportExerciseId || !state.exerciseMap.has(state.reportExerciseId)) {
@@ -2475,9 +3177,13 @@ function renderReportsTab() {
       <div class="section-header">
         <div>
           <h2>Relatórios &amp; Consistência</h2>
-          <p class="section-sub">Acompanhe sua regularidade, recordes pessoais e histórico de sessões.</p>
+          <p class="section-sub">Acompanhe sua regularidade, XP, recordes pessoais e histórico de sessões.</p>
         </div>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-copy-full-summary">📋 Copiar Resumo</button>
       </div>
+
+      <!-- Resumo detalhado de Nível & Fontes de XP -->
+      ${renderXpReportsBreakdownCardHtml(gam)}
 
       <!-- KPIs -->
       <section class="kpi-grid">
@@ -2594,20 +3300,23 @@ function renderReportsTab() {
                       : 'badge-danger';
                   return `
                     <article class="history-item">
-                      <button type="button" class="history-summary" data-toggle-session="${esc(sess.id)}" aria-expanded="${isOpen}">
-                        <div>
-                          <strong style="font-size:0.96rem;">${esc(sess.routineName)}</strong>
-                          <div style="font-size:0.78rem;color:var(--text-muted);margin-top:2px;">
-                            ${formatBrDate(sess.date)} · ${sess.durationMin || 1} min · ${sess.completedSets}/${sess.totalSets} séries · ${sess.totalVolumeKg || 0} kg
+                      <div class="history-summary-wrap">
+                        <button type="button" class="history-summary" data-toggle-session="${esc(sess.id)}" aria-expanded="${isOpen}">
+                          <div>
+                            <strong style="font-size:0.96rem;">${esc(sess.routineName)}</strong>
+                            <div style="font-size:0.78rem;color:var(--text-muted);margin-top:2px;">
+                              ${formatBrDate(sess.date)} · ${sess.durationMin || 1} min · ${sess.completedSets}/${sess.totalSets} séries · ${sess.totalVolumeKg || 0} kg
+                            </div>
+                            <div class="badge-row" style="margin-top:6px;">
+                              <span class="badge ${lumbarClass}">Lombar: ${esc(sess.lumbarStatus || 'Sem dor')}</span>
+                              <span class="badge">Esforço ${sess.effort || 3}/5</span>
+                              ${sess.prs?.length ? `<span class="badge badge-pr">🏆 ${sess.prs.length} PR</span>` : ''}
+                            </div>
                           </div>
-                          <div class="badge-row" style="margin-top:6px;">
-                            <span class="badge ${lumbarClass}">Lombar: ${esc(sess.lumbarStatus || 'Sem dor')}</span>
-                            <span class="badge">Esforço ${sess.effort || 3}/5</span>
-                            ${sess.prs?.length ? `<span class="badge badge-pr">🏆 ${sess.prs.length} PR</span>` : ''}
-                          </div>
-                        </div>
-                        <span style="font-size:1.1rem;color:var(--text-muted);">${isOpen ? '▴' : '▾'}</span>
-                      </button>
+                          <span style="font-size:1.1rem;color:var(--text-muted);">${isOpen ? '▴' : '▾'}</span>
+                        </button>
+                        <button type="button" class="history-copy-btn" data-copy-session="${esc(sess.id)}" title="Copiar resumo desta sessão" aria-label="Copiar resumo da sessão ${esc(sess.routineName)}">📋 Copiar</button>
+                      </div>
                       ${
                         isOpen
                           ? `
@@ -2632,7 +3341,8 @@ function renderReportsTab() {
                               `;
                             })
                             .join('')}
-                          <div style="display:flex;justify-content:flex-end;padding-top:6px;">
+                          <div style="display:flex;justify-content:flex-end;gap:8px;padding-top:6px;">
+                            <button type="button" class="btn btn-secondary btn-sm" data-copy-session="${esc(sess.id)}">📋 Copiar sessão</button>
                             <button type="button" class="btn btn-danger btn-sm" data-delete-session="${esc(sess.id)}">Excluir sessão</button>
                           </div>
                         </div>
@@ -2647,6 +3357,21 @@ function renderReportsTab() {
       </section>
     </div>
   `;
+
+  document.getElementById('btn-copy-full-summary')?.addEventListener('click', async () => {
+    const ok = await copyTextToClipboard(formatReportsSummaryText());
+    showToast(ok ? 'Resumo copiado!' : 'Não foi possível copiar o resumo.', ok ? 'success' : 'error');
+  });
+
+  dom.main.querySelectorAll('[data-copy-session]').forEach((btn) => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const sess = state.sessions.find((s) => s.id === btn.dataset.copySession);
+      if (!sess) return;
+      const ok = await copyTextToClipboard(formatSessionSummaryText(sess));
+      showToast(ok ? 'Resumo copiado!' : 'Não foi possível copiar o resumo.', ok ? 'success' : 'error');
+    });
+  });
 
   document.getElementById('rep-ex-select')?.addEventListener('change', (e) => {
     state.reportExerciseId = e.target.value;
@@ -3032,12 +3757,63 @@ function bindGlobalControls() {
   document.getElementById('btn-timer-skip')?.addEventListener('click', () => stopRestTimer(true));
 }
 
+function showPwaUpdateBanner() {
+  state.pwaUpdateReady = true;
+  const banner = dom.pwaUpdateBanner;
+  if (!banner) return;
+
+  banner.innerHTML = `
+    <div class="pwa-update-actions" style="flex:1;justify-content:space-between;">
+      <button type="button" class="btn btn-primary btn-sm" id="btn-pwa-update-now" style="flex:1;">Nova versão disponível — Atualizar</button>
+      <button type="button" class="icon-btn" id="btn-pwa-update-dismiss" aria-label="Dispensar aviso" style="width:34px;height:34px;">✕</button>
+    </div>
+  `;
+  banner.classList.remove('hidden');
+
+  document.getElementById('btn-pwa-update-now')?.addEventListener('click', async () => {
+    if (state.activeWorkout) {
+      await storage.saveActiveWorkout(state.activeWorkout);
+    }
+    window.location.reload();
+  });
+
+  document.getElementById('btn-pwa-update-dismiss')?.addEventListener('click', () => {
+    banner.classList.add('hidden');
+  });
+}
+
 function registerServiceWorker() {
   if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+    const hadController = Boolean(navigator.serviceWorker.controller);
+
+    // Nunca recarrega automaticamente (especialmente durante treino ativo) — apenas exibe o banner discreto
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (hadController) {
+        showPwaUpdateBanner();
+      }
+    });
+
     window.addEventListener('load', () => {
-      navigator.serviceWorker.register('./service-worker.js').catch((err) => {
-        console.warn('[PWA] Service Worker não registrado:', err);
-      });
+      navigator.serviceWorker
+        .register('./service-worker.js')
+        .then((registration) => {
+          if (registration.waiting && navigator.serviceWorker.controller) {
+            showPwaUpdateBanner();
+          }
+
+          registration.addEventListener('updatefound', () => {
+            const newWorker = registration.installing;
+            if (!newWorker) return;
+            newWorker.addEventListener('statechange', () => {
+              if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
+                showPwaUpdateBanner();
+              }
+            });
+          });
+        })
+        .catch((err) => {
+          console.warn('[PWA] Service Worker não registrado:', err);
+        });
     });
   }
 }

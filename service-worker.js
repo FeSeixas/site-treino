@@ -1,4 +1,5 @@
-const CACHE_NAME = 'fernweh-v2';
+// Para forçar uma atualização limpa do cache em futuras versões, incremente o número em CACHE_NAME (ex.: 'fernweh-v4').
+const CACHE_NAME = 'fernweh-v3';
 const APP_SHELL = [
   './',
   './index.html',
@@ -9,6 +10,7 @@ const APP_SHELL = [
   './js/plates.js',
   './js/storage.js',
   './js/charts.js',
+  './js/gamification.js',
   './js/app.js',
   './icons/icon.svg',
   './icons/icon-192.png',
