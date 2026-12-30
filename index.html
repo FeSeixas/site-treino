@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#090d16" />
+  <meta name="description" content="Acompanhamento de treino em casa com Kit Fernweh 6 em 1, relatórios de sessão, PRs e evolução de ganho de peso." />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="FernwehTrack" />
+  <title>FernwehTrack — Treino em Casa &amp; Evolução</title>
+
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
+  <link rel="apple-touch-icon" href="./icons/icon-192.png" />
+  <link rel="stylesheet" href="./css/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Cabeçalho fixo -->
+    <header class="app-header">
+      <div class="header-inner">
+        <div class="brand">
+          <img src="./icons/icon.svg" alt="" class="brand-logo" width="32" height="32" />
+          <div class="brand-text">
+            <h1>FernwehTrack</h1>
+            <span class="brand-sub">Kit 6 em 1 · Coluna Segura</span>
+          </div>
+        </div>
+
+        <!-- Navegação Desktop (oculta no mobile, onde fica a barra inferior) -->
+        <nav class="desktop-nav" aria-label="Navegação principal">
+          <button type="button" class="nav-btn active" data-tab="train">Treinar</button>
+          <button type="button" class="nav-btn" data-tab="builder">Montar &amp; Biblioteca</button>
+          <button type="button" class="nav-btn" data-tab="reports">Relatórios</button>
+          <button type="button" class="nav-btn" data-tab="weight">Peso</button>
+        </nav>
+
+        <div class="header-actions">
+          <button type="button" class="icon-pill-btn" id="btn-open-safety" aria-label="Equipamento e Regras da Coluna" title="Equipamento e Regras da Coluna">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg>
+            <span class="hide-md">Coluna &amp; Kit</span>
+          </button>
+          <button type="button" class="icon-pill-btn" id="btn-open-plates-quick" aria-label="Visualizador de Anilhas" title="Visualizador de Anilhas">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.5 6.5h11"/><path d="M6.5 17.5h11"/><path d="M6 20V4"/><path d="M18 20V4"/><path d="M3 16V8"/><path d="M21 16V8"/><path d="M2 12h20"/></svg>
+            <span class="hide-md">Anilhas</span>
+          </button>
+          <div id="header-auth-slot" class="header-auth-slot"></div>
+          <button type="button" class="icon-btn" id="btn-open-settings" aria-label="Configurações e Backup" title="Configurações e Backup">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Conteúdo Principal -->
+    <main id="app-main" class="app-main" tabindex="-1"></main>
+
+    <!-- Cronômetro de Descanso Flutuante -->
+    <aside id="rest-timer-bar" class="rest-timer-bar hidden" aria-live="polite">
+      <div class="rest-timer-progress" id="rest-timer-progress"></div>
+      <div class="rest-timer-content">
+        <div class="rest-timer-info">
+          <span class="rest-label">Descanso</span>
+          <strong class="rest-clock" id="rest-timer-clock">01:30</strong>
+          <span class="rest-ex-name" id="rest-timer-exercise"></span>
+        </div>
+        <div class="rest-timer-controls">
+          <button type="button" class="btn-timer" id="btn-timer-minus">-15s</button>
+          <button type="button" class="btn-timer" id="btn-timer-plus">+15s</button>
+          <button type="button" class="btn-timer btn-timer-skip" id="btn-timer-skip">Pular</button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Barra de Navegação Inferior Fixa (Mobile) -->
+    <nav class="bottom-nav" aria-label="Menu inferior">
+      <button type="button" class="bottom-nav-btn active" data-tab="train">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="6 3 20 12 6 21 6 3"/></svg>
+        <span>Treinar</span>
+      </button>
+      <button type="button" class="bottom-nav-btn" data-tab="builder">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="12" y1="18" x2="12" y2="12"/><line x1="9" y1="15" x2="15" y2="15"/></svg>
+        <span>Montar</span>
+      </button>
+      <button type="button" class="bottom-nav-btn" data-tab="reports">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+        <span>Relatórios</span>
+      </button>
+      <button type="button" class="bottom-nav-btn" data-tab="weight">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 6 13.5 15.5 8.5 10.5 1 18"/><polyline points="17 6 23 6 23 12"/></svg>
+        <span>Peso</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Modal Universal -->
+  <div id="modal-overlay" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-dialog" id="modal-dialog">
+      <div class="modal-header">
+        <h2 id="modal-title">Detalhes</h2>
+        <button type="button" class="icon-btn" id="btn-modal-close" aria-label="Fechar modal">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="modal-body" id="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Toast Notifications -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <!-- Input oculto para importar JSON -->
+  <input type="file" id="hidden-import-file" accept="application/json,.json" class="sr-only" />
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
