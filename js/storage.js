@@ -19,11 +19,12 @@ const STORAGE_KEYS = {
   routines: 'ft_v1_routines',
   sessions: 'ft_v1_sessions',
   weights: 'ft_v1_weights',
+  bodyMeasurements: 'ft_v1_body_measurements',
   activeWorkout: 'ft_v1_active_workout',
   syncMeta: 'ft_v1_sync_meta'
 };
 
-const CLOUD_DOCS = ['settings', 'routines', 'exercises', 'sessions', 'weights'];
+const CLOUD_DOCS = ['settings', 'routines', 'exercises', 'sessions', 'weights', 'bodyMeasurements'];
 
 function getDefaultSettings() {
   return {
@@ -42,7 +43,8 @@ function getDefaultSyncMeta() {
       routines: 0,
       exercises: 0,
       sessions: 0,
-      weights: 0
+      weights: 0,
+      bodyMeasurements: 0
     },
     pendingSync: [],
     lastSyncedUid: null
@@ -205,6 +207,11 @@ class HybridStorageProvider {
     const existingWeights = this._read(STORAGE_KEYS.weights, null);
     if (!Array.isArray(existingWeights)) {
       this._write(STORAGE_KEYS.weights, []);
+    }
+
+    const existingMeasurements = this._read(STORAGE_KEYS.bodyMeasurements, null);
+    if (!Array.isArray(existingMeasurements)) {
+      this._write(STORAGE_KEYS.bodyMeasurements, []);
     }
 
     this._bindNetworkEvents();
@@ -385,6 +392,7 @@ class HybridStorageProvider {
     if (docId === 'exercises') return this._read(STORAGE_KEYS.exercises, DEFAULT_EXERCISES);
     if (docId === 'sessions') return this._read(STORAGE_KEYS.sessions, []);
     if (docId === 'weights') return this._read(STORAGE_KEYS.weights, []);
+    if (docId === 'bodyMeasurements') return this._read(STORAGE_KEYS.bodyMeasurements, []);
     return null;
   }
 
@@ -397,12 +405,13 @@ class HybridStorageProvider {
   _hasLocalUserData() {
     const sessions = this._getLocalDocData('sessions');
     const weights = this._getLocalDocData('weights');
+    const bodyMeasurements = this._getLocalDocData('bodyMeasurements');
     const exercises = this._getLocalDocData('exercises');
     const routines = this._getLocalDocData('routines');
     const settings = this._getLocalDocData('settings');
     const meta = this._getSyncMeta();
 
-    if (sessions.length > 0 || weights.length > 0) return true;
+    if (sessions.length > 0 || weights.length > 0 || bodyMeasurements.length > 0) return true;
     if (exercises.some((e) => e.isCustom || (e.videoUrl && e.videoUrl.trim()))) return true;
     if (routines.length !== DEFAULT_ROUTINES.length) return true;
     if (JSON.stringify(routines) !== JSON.stringify(DEFAULT_ROUTINES)) return true;
@@ -586,17 +595,17 @@ class HybridStorageProvider {
             if (JSON.stringify(merged) !== JSON.stringify(cloudData)) {
               docsToPush.push({ docId: 'sessions', data: merged, updatedAt: mergedTs });
             }
-          } else if (docId === 'weights') {
+          } else if (docId === 'weights' || docId === 'bodyMeasurements') {
             const merged = this._mergeArrayById(localData, cloudData, (w) =>
               Number(w.updatedAt) || Number(w.createdAt) || 0
             );
             merged.sort((a, b) => a.date.localeCompare(b.date) || (a.createdAt || 0) - (b.createdAt || 0));
             const mergedTs = Math.max(localTs, cloudTs, now);
-            this._setLocalDocData('weights', merged);
-            meta.updatedAt.weights = mergedTs;
+            this._setLocalDocData(docId, merged);
+            meta.updatedAt[docId] = mergedTs;
             localChanged = true;
             if (JSON.stringify(merged) !== JSON.stringify(cloudData)) {
-              docsToPush.push({ docId: 'weights', data: merged, updatedAt: mergedTs });
+              docsToPush.push({ docId, data: merged, updatedAt: mergedTs });
             }
           } else if (docId === 'exercises') {
             const merged = this._mergeExercisesById(localData, cloudData);
@@ -847,6 +856,49 @@ class HybridStorageProvider {
     return filtered;
   }
 
+  async getBodyMeasurements() {
+    const list = this._read(STORAGE_KEYS.bodyMeasurements, []);
+    if (!Array.isArray(list)) return [];
+    return list.sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')) || (a.createdAt || 0) - (b.createdAt || 0));
+  }
+
+  async saveBodyMeasurement(entry) {
+    const list = await this.getBodyMeasurements();
+    const now = Date.now();
+    const parseOptCm = (val) => {
+      if (val === null || val === undefined || val === '') return null;
+      const num = Number(val);
+      return Number.isFinite(num) && num > 0 ? Math.round(num * 10) / 10 : null;
+    };
+    const saved = {
+      id: entry.id || `bm-${now}-${Math.random().toString(36).slice(2, 6)}`,
+      date: entry.date,
+      waistCm: parseOptCm(entry.waistCm),
+      chestCm: parseOptCm(entry.chestCm),
+      armCm: parseOptCm(entry.armCm),
+      thighCm: parseOptCm(entry.thighCm),
+      note: (entry.note || '').trim(),
+      createdAt: entry.createdAt || now,
+      updatedAt: now
+    };
+    const idx = list.findIndex((m) => m.id === saved.id);
+    if (idx >= 0) {
+      list[idx] = saved;
+    } else {
+      list.push(saved);
+    }
+    list.sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')) || (a.createdAt || 0) - (b.createdAt || 0));
+    this._persistAndSync('bodyMeasurements', list);
+    return saved;
+  }
+
+  async deleteBodyMeasurement(measurementId) {
+    const list = await this.getBodyMeasurements();
+    const filtered = list.filter((m) => m.id !== measurementId);
+    this._persistAndSync('bodyMeasurements', filtered);
+    return filtered;
+  }
+
   async getActiveWorkout() {
     return this._read(STORAGE_KEYS.activeWorkout, null);
   }
@@ -865,12 +917,13 @@ class HybridStorageProvider {
   }
 
   async exportBackup() {
-    const [settings, exercises, routines, sessions, weights] = await Promise.all([
+    const [settings, exercises, routines, sessions, weights, bodyMeasurements] = await Promise.all([
       this.getSettings(),
       this.getExercises(),
       this.getRoutines(),
       this.getSessions(),
-      this.getWeights()
+      this.getWeights(),
+      this.getBodyMeasurements()
     ]);
 
     return {
@@ -882,7 +935,8 @@ class HybridStorageProvider {
         exercises,
         routines,
         sessions,
-        weights
+        weights,
+        bodyMeasurements
       }
     };
   }
@@ -891,7 +945,7 @@ class HybridStorageProvider {
     if (!payload || typeof payload !== 'object' || !payload.data) {
       throw new Error('Arquivo de backup inválido. Selecione um JSON exportado pelo app.');
     }
-    const { settings, exercises, routines, sessions, weights } = payload.data;
+    const { settings, exercises, routines, sessions, weights, bodyMeasurements } = payload.data;
 
     if (settings && typeof settings === 'object') {
       this._persistAndSync('settings', { ...getDefaultSettings(), ...settings });
@@ -908,13 +962,17 @@ class HybridStorageProvider {
     if (Array.isArray(weights)) {
       this._persistAndSync('weights', weights);
     }
+    if (Array.isArray(bodyMeasurements)) {
+      this._persistAndSync('bodyMeasurements', bodyMeasurements);
+    }
     await this.clearActiveWorkout();
 
     return {
       exercisesCount: Array.isArray(exercises) ? exercises.length : 0,
       routinesCount: Array.isArray(routines) ? routines.length : 0,
       sessionsCount: Array.isArray(sessions) ? sessions.length : 0,
-      weightsCount: Array.isArray(weights) ? weights.length : 0
+      weightsCount: Array.isArray(weights) ? weights.length : 0,
+      bodyMeasurementsCount: Array.isArray(bodyMeasurements) ? bodyMeasurements.length : 0
     };
   }
 }
@@ -948,6 +1006,9 @@ export const storage = {
   getWeights: () => provider.getWeights(),
   saveWeight: (w) => provider.saveWeight(w),
   deleteWeight: (id) => provider.deleteWeight(id),
+  getBodyMeasurements: () => provider.getBodyMeasurements(),
+  saveBodyMeasurement: (m) => provider.saveBodyMeasurement(m),
+  deleteBodyMeasurement: (id) => provider.deleteBodyMeasurement(id),
   getActiveWorkout: () => provider.getActiveWorkout(),
   saveActiveWorkout: (w) => provider.saveActiveWorkout(w),
   clearActiveWorkout: () => provider.clearActiveWorkout(),

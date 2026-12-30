@@ -22,6 +22,27 @@ import {
   formatDecimal,
   toLocalIsoDate
 } from './charts.js';
+import {
+  buildLastExerciseSessionIndex,
+  getLastCompletedSetsForExercise,
+  getGhostSetForIndex,
+  formatGhostSetText,
+  didBeatGhostSet,
+  BODY_MEASUREMENT_FIELDS,
+  computeBodyMeasurementStats,
+  formatBodyMeasurementsClipboardSummary,
+  formatCmPtBr,
+  WARMUP_EXPRESS_STAGES,
+  WARMUP_TOTAL_SECONDS,
+  evaluateKitCeiling
+} from './training-helpers.js';
+import {
+  buildShareCardModel,
+  generateWorkoutShareCardImage,
+  canNativeSharePng,
+  downloadShareCardPng,
+  shareCardPngNative
+} from './share-card.js';
 
 // ============================================================================
 // ESTADO GLOBAL
@@ -39,6 +60,7 @@ const state = {
   routines: [],
   sessions: [],
   weights: [],
+  bodyMeasurements: [],
   activeWorkout: null,
 
   // Filtros e visualizações
@@ -55,6 +77,21 @@ const state = {
 
   weightChartMode: 'cumulative', // 'cumulative' | 'bodyweight'
   editingWeightId: null,
+  measurementsExpanded: false,
+  expandedCeilingTips: new Set(),
+  warmedUpSessionStartedAt: null,
+  activeLastSessionIndex: null,
+  onModalCloseCleanup: null,
+
+  warmupTimer: {
+    active: false,
+    paused: false,
+    stageIdx: 0,
+    stageElapsedMs: 0,
+    lastTickMs: 0,
+    halfwayNotified: false,
+    intervalId: null
+  },
 
   // Wake Lock & Timers
   wakeLockSentinel: null,
@@ -288,6 +325,15 @@ function playTimerBeep(kind = 'rest') {
         { offset: 0, freq: 880, dur: 0.11, gain: 0.2 },
         { offset: 0.13, freq: 1175, dur: 0.11, gain: 0.22 },
         { offset: 0.26, freq: 1568, dur: 0.2, gain: 0.24 }
+      ],
+      'warmup-step': [
+        { offset: 0, freq: 740, dur: 0.12, gain: 0.18 },
+        { offset: 0.15, freq: 988, dur: 0.16, gain: 0.2 }
+      ],
+      'warmup-done': [
+        { offset: 0, freq: 784, dur: 0.11, gain: 0.2 },
+        { offset: 0.13, freq: 1046, dur: 0.11, gain: 0.22 },
+        { offset: 0.26, freq: 1318, dur: 0.24, gain: 0.24 }
       ]
     };
 
@@ -592,6 +638,7 @@ async function stopIsoTimer({ applyResult = false, markDone = false } = {}) {
     recomputeWorkoutExercisePRs(ex);
     await storage.saveActiveWorkout(wk);
     syncExerciseSetRowsDOM(exIdx);
+    updateGhostRowDOM(exIdx, setIdx);
     startRestTimer(ex.restSec, ex.exerciseName);
     if (setObj.isPR) {
       showToast(`🏆 Novo PR em ${ex.exerciseName}: ${formatSetRecordLabel(setObj, ex.trackingType)}!`, 'pr');
@@ -603,6 +650,7 @@ async function stopIsoTimer({ applyResult = false, markDone = false } = {}) {
       recomputeWorkoutExercisePRs(ex);
       syncExerciseSetRowsDOM(exIdx);
     }
+    updateGhostRowDOM(exIdx, setIdx);
     await storage.saveActiveWorkout(wk);
     showToast(`⏱ ${measuredSec}s registrados na Série ${setIdx + 1}. Toque em ✓ para concluir.`, 'info');
   }
@@ -718,26 +766,22 @@ function getPhaseStatus() {
 /**
  * Retorna a referência da última sessão registrada para um exercício.
  */
-function getLastSessionReference(exerciseId, trackingType) {
-  for (const session of state.sessions) {
-    const exLog = (session.exercises || []).find((e) => e.exerciseId === exerciseId);
-    if (!exLog) continue;
-    const doneSets = (exLog.sets || []).filter((s) => s.done);
-    if (doneSets.length === 0) continue;
+function getLastSessionReference(exerciseId, trackingType, prebuiltIndex = null) {
+  const entry = getLastCompletedSetsForExercise(state.sessions, exerciseId, prebuiltIndex);
+  if (!entry) return null;
+  const { session, doneSets } = entry;
 
-    if (trackingType === 'reps_only') {
-      return `Último (${formatBrDate(session.date)}): ${doneSets.map((s) => s.reps).join(', ')} reps`;
-    }
-    if (trackingType === 'time_seconds') {
-      return `Último (${formatBrDate(session.date)}): ${doneSets.map((s) => `${s.seconds}s`).join(', ')}`;
-    }
-    const allSameWeight = doneSets.every((s) => Number(s.weight) === Number(doneSets[0].weight));
-    if (allSameWeight) {
-      return `Último (${formatBrDate(session.date)}): ${formatKg(doneSets[0].weight)} kg × ${doneSets.map((s) => s.reps).join(', ')}`;
-    }
-    return `Último (${formatBrDate(session.date)}): ${doneSets.map((s) => `${formatKg(s.weight)}kg×${s.reps}`).join(' · ')}`;
+  if (trackingType === 'reps_only') {
+    return `Último (${formatBrDate(session.date)}): ${doneSets.map((s) => s.reps).join(', ')} reps`;
   }
-  return null;
+  if (trackingType === 'time_seconds') {
+    return `Último (${formatBrDate(session.date)}): ${doneSets.map((s) => `${s.seconds}s`).join(', ')}`;
+  }
+  const allSameWeight = doneSets.every((s) => Number(s.weight) === Number(doneSets[0].weight));
+  if (allSameWeight) {
+    return `Último (${formatBrDate(session.date)}): ${formatKg(doneSets[0].weight)} kg × ${doneSets.map((s) => s.reps).join(', ')}`;
+  }
+  return `Último (${formatBrDate(session.date)}): ${doneSets.map((s) => `${formatKg(s.weight)}kg×${s.reps}`).join(' · ')}`;
 }
 
 /**
@@ -778,10 +822,8 @@ function getExerciseHistoricalBest(exerciseId, trackingType) {
  * Regras: maior carga com mesmas ou mais reps, nova carga máxima, ou mais reps na mesma carga.
  */
 function checkSetIsPR(exerciseId, trackingType, setObj, bestSoFarInWorkout = null) {
-  const histBest = getExerciseHistoricalBest(exerciseId, trackingType);
-  if (!histBest) return false; // precisa superar um registro anterior
-
-  const baseline = bestSoFarInWorkout || histBest;
+  const baseline = bestSoFarInWorkout || getExerciseHistoricalBest(exerciseId, trackingType);
+  if (!baseline) return false; // precisa superar um registro anterior
 
   if (trackingType === 'reps_only') {
     return (Number(setObj.reps) || 0) > baseline.reps;
@@ -914,7 +956,13 @@ function computeConsistencyStats() {
 // ============================================================================
 // CONTROLE DE MODAL UNIVERSAL
 // ============================================================================
-function openModal(title, htmlContent) {
+function openModal(title, htmlContent, onClose = null) {
+  if (typeof state.onModalCloseCleanup === 'function') {
+    const prevCleanup = state.onModalCloseCleanup;
+    state.onModalCloseCleanup = null;
+    try { prevCleanup(); } catch { /* ignore */ }
+  }
+  state.onModalCloseCleanup = typeof onClose === 'function' ? onClose : null;
   dom.modalTitle.textContent = title;
   dom.modalBody.innerHTML = htmlContent;
   dom.modalOverlay.classList.remove('hidden');
@@ -922,6 +970,11 @@ function openModal(title, htmlContent) {
 }
 
 function closeModal() {
+  if (typeof state.onModalCloseCleanup === 'function') {
+    const cleanup = state.onModalCloseCleanup;
+    state.onModalCloseCleanup = null;
+    try { cleanup(); } catch { /* ignore */ }
+  }
   dom.modalOverlay.classList.add('hidden');
   dom.modalBody.innerHTML = '';
   document.body.classList.remove('modal-open');
@@ -1275,7 +1328,7 @@ async function openSettingsModal() {
 
       <div class="card-subtle" style="display:flex;flex-direction:column;gap:10px;">
         <strong style="font-size:0.9rem;">Backup de Dados (JSON)</strong>
-        <p style="margin:0;font-size:0.8rem;color:var(--text-muted);">Exporte todos os seus treinos, biblioteca, vídeos salvos, relatórios e histórico de peso ou importe um backup anterior.</p>
+        <p style="margin:0;font-size:0.8rem;color:var(--text-muted);">Exporte todos os seus treinos, biblioteca, vídeos salvos, relatórios, peso e medidas corporais ou importe um backup anterior.</p>
         <div class="form-grid-2">
           <button type="button" class="btn btn-secondary btn-sm" id="btn-export-backup">Exportar Backup (JSON)</button>
           <button type="button" class="btn btn-secondary btn-sm" id="btn-import-backup">Importar Backup (JSON)</button>
@@ -1355,8 +1408,9 @@ dom.hiddenImportFile.addEventListener('change', async (e) => {
     await loadAllData();
     closeModal();
     renderApp();
+    const bmNote = summary.bodyMeasurementsCount ? `, ${summary.bodyMeasurementsCount} medidas` : '';
     showToast(
-      `Backup importado: ${summary.routinesCount} rotinas, ${summary.sessionsCount} sessões, ${summary.weightsCount} pesagens.`,
+      `Backup importado: ${summary.routinesCount} rotinas, ${summary.sessionsCount} sessões, ${summary.weightsCount} pesagens${bmNote}.`,
       'success'
     );
   } catch (err) {
@@ -1612,37 +1666,27 @@ async function startWorkout(routineId) {
       trackingType = 'time_seconds';
     }
 
-    // Pré-carrega carga da última sessão se houver, senão carga da rotina
-    let initialLoad = Number(item.load ?? ex?.defaultLoad ?? 0);
-    let initialReps = 12;
-    let initialSeconds = parseIsoTarget(item.repsTarget, 30).min;
-
-    for (const sess of state.sessions) {
-      const prevEx = (sess.exercises || []).find((e) => e.exerciseId === item.exerciseId);
-      if (prevEx) {
-        const done = (prevEx.sets || []).filter((s) => s.done);
-        if (done.length > 0) {
-          if (trackingType === 'weight_reps') {
-            initialLoad = Number(done[0].weight) || initialLoad;
-            initialReps = Number(done[0].reps) || initialReps;
-          } else if (trackingType === 'reps_only') {
-            initialReps = Number(done[0].reps) || initialReps;
-          } else {
-            initialSeconds = Number(done[0].seconds) || initialSeconds;
-          }
-        }
-        break;
-      }
-    }
+    // Pré-carrega carga/reps da última sessão por série (com fallback na última série feita ou padrão)
+    const defaultLoad = Number(item.load ?? ex?.defaultLoad ?? 0);
+    const defaultReps = 12;
+    const defaultSeconds = parseIsoTarget(item.repsTarget, 30).min;
+    const prevEntry = getLastCompletedSetsForExercise(state.sessions, item.exerciseId);
+    const prevDoneSets = prevEntry?.doneSets || [];
 
     const numSets = Math.max(1, Number(item.sets) || 3);
-    const sets = Array.from({ length: numSets }, () => ({
-      weight: trackingType === 'weight_reps' ? initialLoad : 0,
-      reps: trackingType === 'time_seconds' ? 0 : initialReps,
-      seconds: trackingType === 'time_seconds' ? initialSeconds : 0,
-      done: false,
-      isPR: false
-    }));
+    const sets = Array.from({ length: numSets }, (_, setIdx) => {
+      const refSet = prevDoneSets[setIdx] || prevDoneSets[prevDoneSets.length - 1] || null;
+      const w = trackingType === 'weight_reps' ? (Number(refSet?.weight) || defaultLoad) : 0;
+      const r = trackingType === 'time_seconds' ? 0 : (Number(refSet?.reps) || defaultReps);
+      const sec = trackingType === 'time_seconds' ? (Number(refSet?.seconds) || defaultSeconds) : 0;
+      return {
+        weight: w,
+        reps: r,
+        seconds: sec,
+        done: false,
+        isPR: false
+      };
+    });
 
     return {
       exerciseId: item.exerciseId,
@@ -1728,6 +1772,26 @@ function renderXpCompactCardHtml(gam) {
   `;
 }
 
+function renderCeilingTipsPanelHtml(ceiling) {
+  if (!ceiling || !ceiling.reached) return '';
+  return `
+    <div class="ceiling-tips-panel">
+      <div class="ceiling-tips-summary">${esc(ceiling.summary)}</div>
+      <ol class="ceiling-tips-list">
+        ${ceiling.tips
+          .map(
+            (t) => `
+          <li>
+            <strong>${esc(t.title)}:</strong> ${esc(t.detail)}
+          </li>
+        `
+          )
+          .join('')}
+      </ol>
+    </div>
+  `;
+}
+
 function renderTrainTab() {
   if (state.activeWorkout) {
     renderActiveWorkoutView();
@@ -1737,6 +1801,7 @@ function renderTrainTab() {
   const phase = getPhaseStatus();
   const stats = computeConsistencyStats();
   const gam = computeGamification(state.sessions, state.weights);
+  const lastSessionIndex = buildLastExerciseSessionIndex(state.sessions);
 
   dom.main.innerHTML = `
     <div class="section-stack">
@@ -1783,12 +1848,39 @@ function renderTrainTab() {
                 ${routine.preAssemblyNote ? `<p class="routine-note">${esc(routine.preAssemblyNote)}</p>` : ''}
                 <ul class="routine-preview-list">
                   ${routine.items
-                    .map((it) => {
+                    .map((it, itemIdx) => {
                       const ex = state.exerciseMap.get(it.exerciseId);
+                      const ceiling = evaluateKitCeiling({
+                        exerciseId: it.exerciseId,
+                        exerciseName: ex?.name || '',
+                        muscle: ex?.muscle || '',
+                        trackingType: it.trackingType || ex?.trackingType || 'weight_reps',
+                        plateMode: it.plateMode ?? ex?.plateMode ?? 'none',
+                        repsTarget: it.repsTarget || '',
+                        sessions: state.sessions,
+                        lastSessionIndex
+                      });
+                      const tipKey = `preview-${routine.id}-${itemIdx}`;
+                      const isExpanded = ceiling.reached && state.expandedCeilingTips.has(tipKey);
                       return `
-                        <li>
-                          <span class="routine-preview-name">${esc(ex?.name || 'Exercício')}</span>
-                          <span class="routine-preview-meta">${it.sets}× ${esc(it.repsTarget || '')}</span>
+                        <li class="${ceiling.reached ? 'has-ceiling-tip' : ''}">
+                          <div class="routine-preview-row">
+                            <span class="routine-preview-name">${esc(ex?.name || 'Exercício')}</span>
+                            <span class="routine-preview-meta">${it.sets}× ${esc(it.repsTarget || '')}</span>
+                          </div>
+                          ${
+                            ceiling.reached
+                              ? `
+                            <button type="button" class="ceiling-tag-btn is-compact" data-toggle-ceiling="${esc(tipKey)}" aria-expanded="${isExpanded}">
+                              <span>⚡ Teto atingido — Dica de progressão</span>
+                              <span class="ceiling-chevron">${isExpanded ? '▴' : '▾'}</span>
+                            </button>
+                            <div class="ceiling-tips-slot ${isExpanded ? '' : 'hidden'}" data-ceiling-slot="${esc(tipKey)}">
+                              ${renderCeilingTipsPanelHtml(ceiling)}
+                            </div>
+                          `
+                              : ''
+                          }
                         </li>
                       `;
                     })
@@ -1817,6 +1909,20 @@ function renderTrainTab() {
     startNewRoutineEditor();
   });
 
+  dom.main.querySelectorAll('[data-toggle-ceiling]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const key = btn.dataset.toggleCeiling;
+      const slot = dom.main.querySelector(`[data-ceiling-slot="${CSS.escape(key)}"]`);
+      const expanded = !state.expandedCeilingTips.has(key);
+      if (expanded) state.expandedCeilingTips.add(key);
+      else state.expandedCeilingTips.delete(key);
+      btn.setAttribute('aria-expanded', String(expanded));
+      const chev = btn.querySelector('.ceiling-chevron');
+      if (chev) chev.textContent = expanded ? '▴' : '▾';
+      slot?.classList.toggle('hidden', !expanded);
+    });
+  });
+
   dom.main.querySelectorAll('[data-start-routine]').forEach((btn) => {
     btn.addEventListener('click', () => startWorkout(btn.dataset.startRoutine));
   });
@@ -1829,12 +1935,267 @@ function renderTrainTab() {
   });
 }
 
+function renderWarmupBarHtml(wk) {
+  const isWarmedUp = Boolean(wk && state.warmedUpSessionStartedAt === wk.startedAt);
+  if (isWarmedUp) {
+    return `
+      <div class="warmup-bar is-warmed" id="active-warmup-bar">
+        <div class="warmup-bar-left">
+          <span class="badge badge-success warmup-done-badge">Aquecido ✓</span>
+          <span class="warmup-bar-sub">Mobilidade e core ativados</span>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-open-warmup">Repetir (3 min)</button>
+      </div>
+    `;
+  }
+  return `
+    <div class="warmup-bar" id="active-warmup-bar">
+      <button type="button" class="warmup-trigger-btn" id="btn-open-warmup">
+        <span class="warmup-trigger-title">🔥 Aquecimento Express (3 min)</span>
+        <span class="warmup-trigger-meta">Opcional · Coluna segura ▸</span>
+      </button>
+    </div>
+  `;
+}
+
+function stopWarmupTimer() {
+  const wt = state.warmupTimer;
+  if (wt.intervalId) {
+    clearInterval(wt.intervalId);
+    wt.intervalId = null;
+  }
+  wt.active = false;
+  wt.paused = false;
+}
+
+function refreshActiveWarmupBarDOM() {
+  const bar = document.getElementById('active-warmup-bar');
+  if (!bar || !state.activeWorkout) return;
+  bar.outerHTML = renderWarmupBarHtml(state.activeWorkout);
+  document.getElementById('btn-open-warmup')?.addEventListener('click', openWarmupExpressModal);
+}
+
+function openWarmupExpressModal() {
+  stopWarmupTimer();
+  const wt = state.warmupTimer;
+  wt.active = true;
+  wt.paused = false;
+  wt.stageIdx = 0;
+  wt.stageElapsedMs = 0;
+  wt.lastTickMs = Date.now();
+  wt.halfwayNotified = false;
+
+  function getTotalElapsedSec() {
+    let prior = 0;
+    for (let i = 0; i < wt.stageIdx; i++) {
+      prior += WARMUP_EXPRESS_STAGES[i].durationSec;
+    }
+    const currDur = WARMUP_EXPRESS_STAGES[wt.stageIdx]?.durationSec || 0;
+    return Math.min(WARMUP_TOTAL_SECONDS, prior + Math.min(currDur, wt.stageElapsedMs / 1000));
+  }
+
+  function finishWarmupFlow() {
+    stopWarmupTimer();
+    playTimerBeep('warmup-done');
+    triggerVibration([120, 60, 120, 60, 180]);
+    if (state.activeWorkout) {
+      state.warmedUpSessionStartedAt = state.activeWorkout.startedAt;
+      refreshActiveWarmupBarDOM();
+    }
+    dom.modalBody.innerHTML = `
+      <div class="warmup-complete-box">
+        <div class="warmup-complete-icon" aria-hidden="true">🔥</div>
+        <h3>Aquecido ✓</h3>
+        <p>Ombros, coluna, quadril e core ativados com segurança. Bom treino!</p>
+        <button type="button" class="btn btn-success btn-block" id="btn-warmup-start-training">Ir para o treino 💪</button>
+      </div>
+    `;
+    document.getElementById('btn-warmup-start-training')?.addEventListener('click', closeModal);
+  }
+
+  function advanceWarmupStage(fromSkip = false) {
+    if (wt.stageIdx + 1 >= WARMUP_EXPRESS_STAGES.length) {
+      finishWarmupFlow();
+      return;
+    }
+    wt.stageIdx += 1;
+    wt.stageElapsedMs = 0;
+    wt.lastTickMs = Date.now();
+    wt.halfwayNotified = false;
+    if (!fromSkip) {
+      playTimerBeep('warmup-step');
+      triggerVibration([110, 60, 110]);
+    }
+    renderWarmupModalBody();
+  }
+
+  function renderWarmupModalBody() {
+    const stage = WARMUP_EXPRESS_STAGES[wt.stageIdx];
+    if (!stage) {
+      finishWarmupFlow();
+      return;
+    }
+
+    const stageElapsedSec = Math.min(stage.durationSec, wt.stageElapsedMs / 1000);
+    const stageRemainingSec = Math.max(0, Math.ceil(stage.durationSec - stageElapsedSec));
+    const stagePct = Math.min(100, Math.round((stageElapsedSec / stage.durationSec) * 100));
+    const totalElapsed = getTotalElapsedSec();
+    const totalRemainingSec = Math.max(0, Math.ceil(WARMUP_TOTAL_SECONDS - totalElapsed));
+    const totalPct = Math.min(100, Math.round((totalElapsed / WARMUP_TOTAL_SECONDS) * 100));
+    const showHalfway = Boolean(stage.halfwayCue && stageElapsedSec >= stage.durationSec / 2);
+
+    dom.modalBody.innerHTML = `
+      <div class="warmup-modal-stack">
+        <div class="warmup-overall-head">
+          <span class="badge badge-warning">Bloco ${wt.stageIdx + 1} de ${WARMUP_EXPRESS_STAGES.length} · ${esc(stage.rangeLabel)}</span>
+          <span class="warmup-total-rem" id="warmup-total-rem">Total restante: ${formatClock(totalRemainingSec)}</span>
+        </div>
+
+        <div class="progress-track">
+          <div class="progress-fill warmup-progress-fill" id="warmup-total-bar" style="width:${totalPct}%"></div>
+        </div>
+
+        <div class="warmup-stage-card">
+          <div class="warmup-stage-top">
+            <span class="warmup-stage-icon" aria-hidden="true">${stage.icon}</span>
+            <div class="warmup-stage-heading">
+              <h3>${esc(stage.title)}</h3>
+              <span class="warmup-stage-status" id="warmup-status-label">${wt.paused ? '⏸ Pausado' : 'Em andamento · Coluna segura'}</span>
+            </div>
+            <strong class="warmup-clock" id="warmup-stage-clock">${formatClock(stageRemainingSec)}</strong>
+          </div>
+
+          <p class="warmup-instruction">${esc(stage.instruction)}</p>
+
+          <div class="warmup-halfway-cue ${showHalfway ? '' : 'hidden'}" id="warmup-halfway-cue">
+            ↻ ${esc(stage.halfwayCue || '')}
+          </div>
+
+          <div class="warmup-stage-track">
+            <div class="warmup-stage-fill" id="warmup-stage-bar" style="width:${stagePct}%"></div>
+          </div>
+        </div>
+
+        <div class="warmup-controls">
+          <button type="button" class="btn btn-primary" id="btn-warmup-toggle-pause">${wt.paused ? '▶ Retomar' : '⏸ Pausar'}</button>
+          <button type="button" class="btn btn-secondary" id="btn-warmup-skip">Pular etapa ⏭</button>
+          <button type="button" class="btn btn-ghost" id="btn-warmup-close">Fechar</button>
+        </div>
+
+        <ol class="warmup-timeline">
+          ${WARMUP_EXPRESS_STAGES.map((st, idx) => {
+            const cls = idx < wt.stageIdx ? 'is-done' : idx === wt.stageIdx ? 'is-current' : '';
+            const marker = idx < wt.stageIdx ? '✓' : idx === wt.stageIdx ? '▶' : String(idx + 1);
+            return `
+              <li class="${cls}">
+                <span class="warmup-tl-marker">${marker}</span>
+                <div class="warmup-tl-body">
+                  <strong>${esc(st.title)}</strong>
+                  <span>${esc(st.rangeLabel)} (${st.durationSec}s)</span>
+                </div>
+              </li>
+            `;
+          }).join('')}
+        </ol>
+      </div>
+    `;
+
+    document.getElementById('btn-warmup-toggle-pause')?.addEventListener('click', () => {
+      wt.paused = !wt.paused;
+      wt.lastTickMs = Date.now();
+      const pauseBtn = document.getElementById('btn-warmup-toggle-pause');
+      if (pauseBtn) pauseBtn.textContent = wt.paused ? '▶ Retomar' : '⏸ Pausar';
+      const statusEl = document.getElementById('warmup-status-label');
+      if (statusEl) statusEl.textContent = wt.paused ? '⏸ Pausado' : 'Em andamento · Coluna segura';
+    });
+
+    document.getElementById('btn-warmup-skip')?.addEventListener('click', () => {
+      advanceWarmupStage(true);
+    });
+
+    document.getElementById('btn-warmup-close')?.addEventListener('click', closeModal);
+  }
+
+  function tickWarmup() {
+    if (!wt.active || wt.paused) return;
+    const now = Date.now();
+    const dt = Math.max(0, now - wt.lastTickMs);
+    wt.lastTickMs = now;
+    wt.stageElapsedMs += dt;
+
+    const stage = WARMUP_EXPRESS_STAGES[wt.stageIdx];
+    if (!stage) {
+      finishWarmupFlow();
+      return;
+    }
+
+    const stageDurMs = stage.durationSec * 1000;
+    if (wt.stageElapsedMs >= stageDurMs) {
+      advanceWarmupStage(false);
+      return;
+    }
+
+    const stageElapsedSec = wt.stageElapsedMs / 1000;
+    const stageRemainingSec = Math.max(0, Math.ceil(stage.durationSec - stageElapsedSec));
+    const stagePct = Math.min(100, Math.round((stageElapsedSec / stage.durationSec) * 100));
+    const totalElapsed = getTotalElapsedSec();
+    const totalRemainingSec = Math.max(0, Math.ceil(WARMUP_TOTAL_SECONDS - totalElapsed));
+    const totalPct = Math.min(100, Math.round((totalElapsed / WARMUP_TOTAL_SECONDS) * 100));
+
+    const clockEl = document.getElementById('warmup-stage-clock');
+    if (clockEl) clockEl.textContent = formatClock(stageRemainingSec);
+    const totalRemEl = document.getElementById('warmup-total-rem');
+    if (totalRemEl) totalRemEl.textContent = `Total restante: ${formatClock(totalRemainingSec)}`;
+    const totalBarEl = document.getElementById('warmup-total-bar');
+    if (totalBarEl) totalBarEl.style.width = `${totalPct}%`;
+    const stageBarEl = document.getElementById('warmup-stage-bar');
+    if (stageBarEl) stageBarEl.style.width = `${stagePct}%`;
+
+    if (stage.halfwayCue && !wt.halfwayNotified && stageElapsedSec >= stage.durationSec / 2) {
+      wt.halfwayNotified = true;
+      playTimerBeep('iso-prep-tick');
+      triggerVibration(60);
+      document.getElementById('warmup-halfway-cue')?.classList.remove('hidden');
+    }
+  }
+
+  openModal('🔥 Aquecimento Express (3 min)', '', stopWarmupTimer);
+  playTimerBeep('iso-prep-start');
+  triggerVibration(50);
+  renderWarmupModalBody();
+  wt.intervalId = setInterval(tickWarmup, 200);
+}
+
+function updateGhostRowDOM(exIdx, setIdx) {
+  const wk = state.activeWorkout;
+  const ex = wk?.exercises?.[exIdx];
+  const setObj = ex?.sets?.[setIdx];
+  if (!ex || !setObj) return;
+
+  const ghostEl = dom.main.querySelector(`[data-ghost-row="${exIdx}-${setIdx}"]`);
+  if (!ghostEl) return;
+
+  const lastEntry = getLastCompletedSetsForExercise(state.sessions, ex.exerciseId, state.activeLastSessionIndex);
+  const ghostSet = getGhostSetForIndex(lastEntry, setIdx);
+  if (!ghostSet) return;
+
+  const isIso = isIsometricExercise(ex);
+  const beat = didBeatGhostSet(ghostSet, setObj, ex.trackingType, isIso);
+  ghostEl.classList.toggle('is-beaten', beat);
+  const beatEl = ghostEl.querySelector('.set-ghost-beat');
+  if (beatEl) {
+    beatEl.textContent = beat ? '↑ Superou' : '';
+  }
+}
+
 function renderActiveWorkoutView() {
   const wk = state.activeWorkout;
   const totalSets = wk.exercises.reduce((sum, ex) => sum + ex.sets.length, 0);
   const doneSets = wk.exercises.reduce((sum, ex) => sum + ex.sets.filter((s) => s.done).length, 0);
   const progressPct = totalSets > 0 ? Math.round((doneSets / totalSets) * 100) : 0;
   const elapsedSec = Math.floor((Date.now() - wk.startedAt) / 1000);
+  const lastSessionIndex = buildLastExerciseSessionIndex(state.sessions);
+  state.activeLastSessionIndex = lastSessionIndex;
 
   dom.main.innerHTML = `
     <div class="section-stack">
@@ -1860,15 +2221,30 @@ function renderActiveWorkoutView() {
         </div>
       </section>
 
+      ${renderWarmupBarHtml(wk)}
+
       ${wk.preAssemblyNote ? `<div class="routine-note">${esc(wk.preAssemblyNote)}</div>` : ''}
 
       ${wk.exercises
         .map((ex, exIdx) => {
-          const lastRef = getLastSessionReference(ex.exerciseId, ex.trackingType);
+          const lastRef = getLastSessionReference(ex.exerciseId, ex.trackingType, lastSessionIndex);
+          const lastEntry = getLastCompletedSetsForExercise(state.sessions, ex.exerciseId, lastSessionIndex);
           const allDone = ex.sets.length > 0 && ex.sets.every((s) => s.done);
           const firstWeight = ex.sets[0]?.weight ?? 0;
           const plateText = getPlateBadgeText(ex.plateMode, firstWeight);
           const plateRes = ex.plateMode && ex.plateMode !== 'none' ? resolvePlates(ex.plateMode, firstWeight) : null;
+          const ceiling = evaluateKitCeiling({
+            exerciseId: ex.exerciseId,
+            exerciseName: ex.exerciseName,
+            muscle: ex.muscle,
+            trackingType: ex.trackingType,
+            plateMode: ex.plateMode,
+            repsTarget: ex.repsTarget,
+            sessions: state.sessions,
+            lastSessionIndex
+          });
+          const ceilingKey = `active-${ex.exerciseId}-${exIdx}`;
+          const ceilingOpen = ceiling.reached && state.expandedCeilingTips.has(ceilingKey);
 
           return `
             <article class="card workout-ex-card ${allDone ? 'is-all-done' : ''}" data-ex-idx="${exIdx}">
@@ -1888,6 +2264,22 @@ function renderActiveWorkoutView() {
               </div>
 
               ${lastRef ? `<div class="last-session-pill">🕘 ${esc(lastRef)}</div>` : ''}
+
+              ${
+                ceiling.reached
+                  ? `
+                <div class="ceiling-tip-wrap">
+                  <button type="button" class="ceiling-tag-btn" data-toggle-ceiling="${esc(ceilingKey)}" aria-expanded="${ceilingOpen}">
+                    <span>⚡ Teto atingido — Dica de progressão</span>
+                    <span class="ceiling-chevron">${ceilingOpen ? '▴' : '▾'}</span>
+                  </button>
+                  <div class="ceiling-tips-slot ${ceilingOpen ? '' : 'hidden'}" data-ceiling-slot="${esc(ceilingKey)}">
+                    ${renderCeilingTipsPanelHtml(ceiling)}
+                  </div>
+                </div>
+              `
+                  : ''
+              }
 
               ${
                 plateRes
@@ -1913,6 +2305,10 @@ function renderActiveWorkoutView() {
                       isThisIsoRunning &&
                       state.isoTimer.phase === 'work' &&
                       state.isoTimer.elapsedSec >= state.isoTimer.targetMinSec;
+                    const ghostSet = getGhostSetForIndex(lastEntry, setIdx);
+                    const ghostText = formatGhostSetText(ghostSet, ex.trackingType, isIso);
+                    const beatGhost = ghostText ? didBeatGhostSet(ghostSet, s, ex.trackingType, isIso) : false;
+
                     return `
                       <div class="set-row ${isSingle ? 'single-metric' : ''} ${isIso ? 'has-iso-timer' : ''} ${s.done ? 'is-done' : ''}" data-set-row="${exIdx}-${setIdx}">
                         <div class="set-index">${setIdx + 1}</div>
@@ -1964,6 +2360,16 @@ function renderActiveWorkoutView() {
                         >
                           <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
                         </button>
+                        ${
+                          ghostText
+                            ? `
+                          <div class="set-ghost-row ${beatGhost ? 'is-beaten' : ''}" data-ghost-row="${exIdx}-${setIdx}">
+                            <span class="set-ghost-label">${esc(ghostText)}</span>
+                            <span class="set-ghost-beat">${beatGhost ? '↑ Superou' : ''}</span>
+                          </div>
+                        `
+                            : ''
+                        }
                         ${isThisIsoRunning ? buildIsoTimerPanelHtml() : ''}
                         ${
                           s.isPR
@@ -2089,6 +2495,22 @@ function bindActiveWorkoutEvents() {
     }
   });
 
+  document.getElementById('btn-open-warmup')?.addEventListener('click', openWarmupExpressModal);
+
+  dom.main.querySelectorAll('[data-toggle-ceiling]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const key = btn.dataset.toggleCeiling;
+      const slot = dom.main.querySelector(`[data-ceiling-slot="${CSS.escape(key)}"]`);
+      const expanded = !state.expandedCeilingTips.has(key);
+      if (expanded) state.expandedCeilingTips.add(key);
+      else state.expandedCeilingTips.delete(key);
+      btn.setAttribute('aria-expanded', String(expanded));
+      const chev = btn.querySelector('.ceiling-chevron');
+      if (chev) chev.textContent = expanded ? '▴' : '▾';
+      slot?.classList.toggle('hidden', !expanded);
+    });
+  });
+
   document.getElementById('btn-finish-workout')?.addEventListener('click', openFinishWorkoutModal);
   document.getElementById('btn-finish-workout-bottom')?.addEventListener('click', openFinishWorkoutModal);
 
@@ -2166,6 +2588,9 @@ function bindActiveWorkoutEvents() {
           triggerBtn.classList.toggle('is-warn', !res.exact);
         }
       }
+
+      // Atualiza destaque do fantasma ao vivo sem perder foco
+      updateGhostRowDOM(exIdx, setIdx);
 
       // Recalcula PR ao vivo se a série já estiver marcada como concluída
       if (ex.sets[setIdx].done) {
@@ -2332,6 +2757,80 @@ function renderSessionXpBreakdownHtml(xpEval) {
       </div>
     </div>
   `;
+}
+
+async function openShareCardModal(session, explicitXpEval = null) {
+  if (!session) return;
+  try {
+    const gam = computeGamification(state.sessions, state.weights);
+    let xpGain = 0;
+    let newlyUnlocked = [];
+
+    if (explicitXpEval) {
+      xpGain = explicitXpEval.totalGain || 0;
+      newlyUnlocked = explicitXpEval.newlyUnlockedAchievements || [];
+    } else {
+      const idx = state.sessions.findIndex((s) => s.id === session.id);
+      const priorSessions = idx >= 0 ? state.sessions.slice(idx + 1) : state.sessions;
+      const evalRes = evaluateSessionXpGain(priorSessions, state.weights, session);
+      xpGain = evalRes.totalGain || 0;
+      newlyUnlocked = evalRes.newlyUnlockedAchievements || [];
+    }
+
+    const model = buildShareCardModel({
+      session,
+      gamification: gam,
+      xpGain,
+      newlyUnlockedAchievements: newlyUnlocked
+    });
+    const rendered = await generateWorkoutShareCardImage(model);
+    const nativeShare = canNativeSharePng() && Boolean(rendered.blob);
+
+    openModal(
+      '📸 Card de Resumo do Treino',
+      `
+        <div class="share-card-preview-wrap">
+          <img
+            src="${rendered.dataUrl}"
+            alt="Card de resumo — ${esc(model.routineName)}"
+            class="share-card-preview-img"
+            width="1080"
+            height="1350"
+          />
+        </div>
+        <div class="share-card-actions ${nativeShare ? 'has-native-share' : ''}">
+          ${
+            nativeShare
+              ? `<button type="button" class="btn btn-primary" id="btn-share-card-native">📤 Compartilhar Card</button>`
+              : ''
+          }
+          <button type="button" class="btn ${nativeShare ? 'btn-secondary' : 'btn-primary'}" id="btn-download-card-png">
+            ⬇ Baixar Card (PNG)
+          </button>
+        </div>
+        <div style="font-size:0.76rem;color:var(--text-muted);text-align:center;">
+          Formato 4:5 (1080×1350) · Pronto para WhatsApp e Stories (100% offline).
+        </div>
+      `
+    );
+
+    document.getElementById('btn-download-card-png')?.addEventListener('click', () => {
+      downloadShareCardPng(rendered);
+      showToast('Card PNG baixado!', 'success');
+    });
+
+    document.getElementById('btn-share-card-native')?.addEventListener('click', async () => {
+      const res = await shareCardPngNative(rendered, model);
+      if (res.ok) {
+        showToast('Card compartilhado!', 'success');
+      } else if (res.reason !== 'cancelled') {
+        downloadShareCardPng(rendered);
+        showToast('Compartilhamento indisponível — card baixado em PNG.', 'info');
+      }
+    });
+  } catch (err) {
+    showToast(err?.message || 'Não foi possível gerar o card em imagem.', 'error');
+  }
 }
 
 function openFinishWorkoutModal() {
@@ -2517,12 +3016,17 @@ function openFinishWorkoutModal() {
           <span>${formatBrDate(savedSession.date)} · ${savedSession.durationMin} min · ${savedSession.completedSets}/${savedSession.totalSets} séries · ${formatTonnageKg(xpEarned.sessionTonnageKg)}</span>
           <span>Lombar: ${esc(savedSession.lumbarStatus)} · Esforço: ${savedSession.effort}/5</span>
         </div>
-        <div class="form-grid-2">
+        <div class="post-workout-actions">
+          <button type="button" class="btn btn-primary btn-sm" id="btn-post-share-card">📸 Baixar Card</button>
           <button type="button" class="btn btn-secondary btn-sm" id="btn-post-copy-session">📋 Copiar Sessão</button>
-          <button type="button" class="btn btn-primary btn-sm" id="btn-post-close-reports">Ver Relatórios</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-post-close-reports">Ver Relatórios</button>
         </div>
       `
     );
+
+    document.getElementById('btn-post-share-card')?.addEventListener('click', () => {
+      openShareCardModal(savedSession, xpEarned);
+    });
 
     document.getElementById('btn-post-copy-session')?.addEventListener('click', async () => {
       const ok = await copyTextToClipboard(formatSessionSummaryText(savedSession));
@@ -3176,6 +3680,12 @@ function formatReportsSummaryText() {
     }
   }
 
+  const measurementsSummary = formatBodyMeasurementsClipboardSummary(state.bodyMeasurements);
+  if (measurementsSummary) {
+    lines.push('');
+    lines.push(measurementsSummary);
+  }
+
   return lines.join('\n');
 }
 
@@ -3542,7 +4052,10 @@ function renderReportsTab() {
                           </div>
                           <span style="font-size:1.1rem;color:var(--text-muted);">${isOpen ? '▴' : '▾'}</span>
                         </button>
-                        <button type="button" class="history-copy-btn" data-copy-session="${esc(sess.id)}" title="Copiar resumo desta sessão" aria-label="Copiar resumo da sessão ${esc(sess.routineName)}">📋 Copiar</button>
+                        <div class="history-action-btns">
+                          <button type="button" class="history-copy-btn" data-card-session="${esc(sess.id)}" title="Gerar card em imagem estilo Strava" aria-label="Gerar card da sessão ${esc(sess.routineName)}">📸 Card</button>
+                          <button type="button" class="history-copy-btn" data-copy-session="${esc(sess.id)}" title="Copiar resumo desta sessão" aria-label="Copiar resumo da sessão ${esc(sess.routineName)}">📋 Copiar</button>
+                        </div>
                       </div>
                       ${
                         isOpen
@@ -3568,7 +4081,8 @@ function renderReportsTab() {
                               `;
                             })
                             .join('')}
-                          <div style="display:flex;justify-content:flex-end;gap:8px;padding-top:6px;">
+                          <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;padding-top:6px;">
+                            <button type="button" class="btn btn-primary btn-sm" data-card-session="${esc(sess.id)}">📸 Card</button>
                             <button type="button" class="btn btn-secondary btn-sm" data-copy-session="${esc(sess.id)}">📋 Copiar sessão</button>
                             <button type="button" class="btn btn-danger btn-sm" data-delete-session="${esc(sess.id)}">Excluir sessão</button>
                           </div>
@@ -3611,6 +4125,14 @@ function renderReportsTab() {
       if (galleryBody) {
         galleryBody.innerHTML = renderAchievementsGalleryInnerHtml(gam, state.achievementFilter);
       }
+    });
+  });
+
+  dom.main.querySelectorAll('[data-card-session]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const sess = state.sessions.find((s) => s.id === btn.dataset.cardSession);
+      if (sess) openShareCardModal(sess);
     });
   });
 
@@ -3845,6 +4367,8 @@ function renderWeightTab() {
         `
         }
       </section>
+
+      ${renderBodyMeasurementsSectionHtml()}
     </div>
   `;
 
@@ -3907,7 +4431,189 @@ function renderWeightTab() {
     });
   });
 
+  bindBodyMeasurementsEvents();
   bindChartInteractions();
+}
+
+function renderBodyMeasurementsSectionHtml() {
+  const stats = computeBodyMeasurementStats(state.bodyMeasurements);
+  const isOpen = state.measurementsExpanded;
+  const sortedNewest = [...state.bodyMeasurements].sort(
+    (a, b) => String(b.date || '').localeCompare(String(a.date || '')) || (b.createdAt || 0) - (a.createdAt || 0)
+  );
+
+  const compactPreview =
+    stats.activeParts.length > 0
+      ? stats.activeParts
+          .map((p) => `${p.shortLabel}: ${p.formattedLatest}${p.formattedDelta ? ` (${p.formattedDelta})` : ''}`)
+          .join(' · ')
+      : 'Registro periódico (a cada 2–4 semanas) — todos os campos são opcionais.';
+
+  return `
+    <section class="card measurements-card" aria-label="Medidas Corporais em centímetros">
+      <button type="button" class="measurements-toggle" id="btn-toggle-measurements" aria-expanded="${isOpen}">
+        <div class="measurements-toggle-left">
+          <div class="measurements-title-row">
+            <h2>📏 Medidas Corporais (cm)</h2>
+            <span class="badge ${stats.totalEntries > 0 ? 'badge-primary' : ''}">
+              ${stats.totalEntries > 0 ? `${stats.totalEntries} reg.` : 'Opcional'}
+            </span>
+          </div>
+          <div class="measurements-preview">${esc(compactPreview)}</div>
+        </div>
+        <span class="measurements-chevron" aria-hidden="true">${isOpen ? '▴' : '▾'}</span>
+      </button>
+
+      ${
+        isOpen
+          ? `
+        <div class="measurements-body">
+          ${
+            stats.activeParts.length > 0
+              ? `
+            <div class="measurements-summary-grid">
+              ${stats.parts
+                .map((p) => {
+                  const deltaClass =
+                    p.deltaCm === null
+                      ? ''
+                      : p.key === 'waistCm'
+                      ? p.deltaCm <= 0
+                        ? 'badge-success'
+                        : 'badge-warning'
+                      : p.deltaCm >= 0
+                      ? 'badge-success'
+                      : 'badge-warning';
+                  return `
+                    <div class="measurement-stat-tile">
+                      <span class="measurement-stat-label">${esc(p.shortLabel)}</span>
+                      <strong class="measurement-stat-val">${esc(p.formattedLatest)}</strong>
+                      ${
+                        p.deltaCm !== null
+                          ? `<span class="badge ${deltaClass} measurement-delta-badge">${esc(p.formattedDelta)}</span>`
+                          : `<span class="measurement-stat-sub">${p.hasData ? `1º reg. (${formatBrDate(p.latestDate)})` : 'Sem registro'}</span>`
+                      }
+                    </div>
+                  `;
+                })
+                .join('')}
+            </div>
+          `
+              : ''
+          }
+
+          <form id="measurements-form" class="form-grid card-subtle">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <strong style="font-size:0.9rem;">Nova medição (preencha só o que mediu hoje)</strong>
+              <span style="font-size:0.74rem;color:var(--text-muted);">Todos os campos são opcionais</span>
+            </div>
+
+            <div class="field">
+              <label for="bm-date">Data</label>
+              <input id="bm-date" type="date" class="input" required value="${toLocalIsoDate(new Date())}" />
+            </div>
+
+            <div class="form-grid-2">
+              ${BODY_MEASUREMENT_FIELDS.map(
+                (f) => `
+                <div class="field">
+                  <label for="bm-${f.key}">${esc(f.label)} (cm)</label>
+                  <input id="bm-${f.key}" type="number" inputmode="decimal" step="0.1" min="10" max="250" class="input" placeholder="${esc(f.placeholder)}" />
+                </div>
+              `
+              ).join('')}
+            </div>
+
+            <div class="field">
+              <label for="bm-note">Nota opcional</label>
+              <input id="bm-note" type="text" class="input" placeholder="Ex.: braço relaxado, jejum, pós-treino..." />
+            </div>
+
+            <button type="submit" class="btn btn-primary btn-block">+ Salvar Medidas</button>
+          </form>
+
+          <div class="measurements-history-wrap">
+            <div class="measurements-history-head">
+              <strong>Histórico de Medições (${sortedNewest.length})</strong>
+            </div>
+            ${
+              sortedNewest.length === 0
+                ? `<div class="chart-empty">Nenhuma medida corporal salva ainda.</div>`
+                : `
+              <div class="measurements-history-list">
+                ${sortedNewest
+                  .map((m) => {
+                    const chips = BODY_MEASUREMENT_FIELDS.filter(
+                      (f) => m[f.key] !== null && m[f.key] !== undefined && Number(m[f.key]) > 0
+                    ).map((f) => `<span class="badge">${esc(f.shortLabel)}: ${formatCmPtBr(m[f.key])} cm</span>`);
+
+                    return `
+                      <div class="measurement-history-row">
+                        <div class="measurement-history-main">
+                          <div class="measurement-history-date">${formatBrDate(m.date)}</div>
+                          <div class="badge-row">${chips.join('')}</div>
+                          ${m.note ? `<div class="weight-row-sub">${esc(m.note)}</div>` : ''}
+                        </div>
+                        <button type="button" class="btn btn-danger btn-sm" data-del-bm="${esc(m.id)}" aria-label="Excluir medição de ${formatBrDate(m.date)}">✕</button>
+                      </div>
+                    `;
+                  })
+                  .join('')}
+              </div>
+            `
+            }
+          </div>
+        </div>
+      `
+          : ''
+      }
+    </section>
+  `;
+}
+
+function bindBodyMeasurementsEvents() {
+  document.getElementById('btn-toggle-measurements')?.addEventListener('click', () => {
+    state.measurementsExpanded = !state.measurementsExpanded;
+    renderWeightTab();
+  });
+
+  document.getElementById('measurements-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const date = document.getElementById('bm-date')?.value || toLocalIsoDate(new Date());
+    const waistCm = document.getElementById('bm-waistCm')?.value;
+    const chestCm = document.getElementById('bm-chestCm')?.value;
+    const armCm = document.getElementById('bm-armCm')?.value;
+    const thighCm = document.getElementById('bm-thighCm')?.value;
+    const note = document.getElementById('bm-note')?.value || '';
+
+    const hasAny = [waistCm, chestCm, armCm, thighCm].some((v) => v !== '' && Number(v) > 0);
+    if (!hasAny) {
+      showToast('Preencha pelo menos uma medida (em cm) para salvar.', 'error');
+      return;
+    }
+
+    await storage.saveBodyMeasurement({
+      date,
+      waistCm: waistCm || null,
+      chestCm: chestCm || null,
+      armCm: armCm || null,
+      thighCm: thighCm || null,
+      note
+    });
+    state.bodyMeasurements = await storage.getBodyMeasurements();
+    showToast('Medidas corporais salvas!', 'success');
+    renderWeightTab();
+  });
+
+  dom.main.querySelectorAll('[data-del-bm]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      if (!confirm('Excluir este registro de medidas corporais?')) return;
+      await storage.deleteBodyMeasurement(btn.dataset.delBm);
+      state.bodyMeasurements = await storage.getBodyMeasurements();
+      showToast('Registro de medidas excluído.', 'info');
+      renderWeightTab();
+    });
+  });
 }
 
 // ============================================================================
@@ -3969,13 +4675,14 @@ function renderApp() {
 
 async function loadAllData() {
   await storage.init();
-  const [authUser, settings, exercises, routines, sessions, weights, activeWorkout] = await Promise.all([
+  const [authUser, settings, exercises, routines, sessions, weights, bodyMeasurements, activeWorkout] = await Promise.all([
     storage.getAuthUser(),
     storage.getSettings(),
     storage.getExercises(),
     storage.getRoutines(),
     storage.getSessions(),
     storage.getWeights(),
+    storage.getBodyMeasurements(),
     storage.getActiveWorkout()
   ]);
   state.authUser = authUser;
@@ -3986,6 +4693,7 @@ async function loadAllData() {
   state.routines = routines;
   state.sessions = sessions;
   state.weights = weights;
+  state.bodyMeasurements = bodyMeasurements;
   state.activeWorkout = activeWorkout;
 }
 
